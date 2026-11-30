@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.17.4-alpha] - 2026-11-30
+
+### Changed
+
+- **Dependency bumps (`Cargo.lock`):** `rand 0.10.3 → 0.10.4` (#129), `xxhash-rust 0.8.19 → 0.8.21` (#130), `bytes 1.12.1 → 1.12.2` (#131), `interprocess 2.4.8 → 2.4.10` (#133) — patch bumps via Dependabot (no API changes).
+
 ## [0.17.3-alpha] - 2026-11-19
 
 ### Changed
