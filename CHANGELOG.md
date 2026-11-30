@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [0.17.5-alpha] - 2026-11-30
+
+### Changed
+
+- **Cargo-deny policy:** added `[advisories] yanked = "deny"` to `.cargo/deny.toml` so yanked crates fail the dependency check.
+
+### Fixed
+
+- **Yanked transitive dependency:** bumped `chacha20 0.10.1 → 0.10.2` (pulled in by `rand 0.10.4`) to remove the yanked crate from `Cargo.lock`.
+
 ## [0.17.4-alpha] - 2026-11-30
 
 ### Changed
