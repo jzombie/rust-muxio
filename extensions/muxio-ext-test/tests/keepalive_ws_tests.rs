@@ -239,7 +239,7 @@ async fn stale_progress_probe_withholds_pongs_and_server_disconnects() {
     let marker = tokio::spawn(async move {
         loop {
             marking.mark();
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     });
     tokio::time::sleep(Duration::from_millis(700)).await;

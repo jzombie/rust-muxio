@@ -52,6 +52,11 @@ pub struct KeepaliveConfig {
     /// outbound pings) are gated on probe freshness; see
     /// [`ProgressProbe`].
     pub progress: Option<ProgressProbe>,
+    /// How long the probe may go unstamped before it counts as stale.
+    /// Defaults to `ping_interval`. A wedged loop is evicted within
+    /// `progress_timeout + idle_timeout`; raise it via
+    /// [`Self::with_progress_timeout`] only if your loop iterates slower.
+    pub progress_timeout: Duration,
 }
 
 impl Default for KeepaliveConfig {
@@ -94,12 +99,31 @@ impl KeepaliveConfig {
             ping_interval,
             idle_timeout,
             progress: None,
+            progress_timeout: ping_interval,
         }
     }
 
     /// Attaches an application-progress probe (see [`ProgressProbe`]).
     pub fn with_progress(mut self, probe: ProgressProbe) -> Self {
         self.progress = Some(probe);
+        self
+    }
+
+    /// Overrides the progress-probe staleness window (see the
+    /// `progress_timeout` field). Raises the wedge-to-eviction bound to
+    /// `progress_timeout + idle_timeout`; raise it only when the
+    /// application loop legitimately iterates slower than
+    /// `ping_interval`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `progress_timeout` is zero.
+    pub fn with_progress_timeout(mut self, progress_timeout: Duration) -> Self {
+        assert!(
+            !progress_timeout.is_zero(),
+            "keepalive progress_timeout must be non-zero"
+        );
+        self.progress_timeout = progress_timeout;
         self
     }
 
@@ -116,11 +140,11 @@ impl KeepaliveConfig {
     }
 
     /// `true` when a progress probe is configured and has not been stamped
-    /// within `idle_timeout`.
+    /// within `progress_timeout`.
     pub fn progress_is_stale(&self) -> bool {
         self.progress
             .as_ref()
-            .is_some_and(|probe| probe.is_stale(self.idle_timeout))
+            .is_some_and(|probe| probe.is_stale(self.progress_timeout))
     }
 
     /// Whether an inbound `Ping` should be answered with a `Pong` right
@@ -140,6 +164,11 @@ mod tests {
         let config = KeepaliveConfig::default();
         assert_eq!(config.ping_interval, Duration::from_secs(5));
         assert_eq!(config.idle_timeout, Duration::from_secs(15));
+        assert_eq!(
+            config.progress_timeout,
+            Duration::from_secs(5),
+            "probe staleness defaults to the ping interval, not the idle timeout"
+        );
         assert!(config.progress.is_none());
         assert!(config.should_answer_ping());
     }
@@ -183,6 +212,43 @@ mod tests {
     #[should_panic(expected = "ping_interval must be non-zero")]
     fn rejects_zero_ping_interval() {
         let _ = KeepaliveConfig::new(Duration::ZERO, Duration::from_secs(15));
+    }
+
+    /// Regression: staleness must trip at `progress_timeout`
+    /// (`ping_interval` by default), not at `idle_timeout`. Measuring
+    /// against the full idle window stacked the two timers, so a wedged
+    /// loop kept answering pings for 15s and the peer then needed
+    /// another 15s of silence before evicting (30s at the defaults).
+    #[test]
+    fn probe_goes_stale_at_progress_timeout_not_idle_timeout() {
+        let probe = ProgressProbe::new();
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
+            .with_progress(probe.clone());
+        assert!(config.should_answer_ping(), "fresh probe answers");
+
+        // Past the 100ms progress timeout, well inside the 1s idle window.
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(config.progress_is_stale());
+        assert!(!config.should_answer_ping());
+
+        probe.mark();
+        assert!(config.should_answer_ping(), "marking restores freshness");
+    }
+
+    #[test]
+    fn progress_timeout_override_applies() {
+        let probe = ProgressProbe::new();
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
+            .with_progress(probe)
+            .with_progress_timeout(Duration::from_millis(50));
+        assert_eq!(config.progress_timeout, Duration::from_millis(50));
+    }
+
+    #[test]
+    #[should_panic(expected = "progress_timeout must be non-zero")]
+    fn rejects_zero_progress_timeout() {
+        let _ = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
+            .with_progress_timeout(Duration::ZERO);
     }
 
     #[test]

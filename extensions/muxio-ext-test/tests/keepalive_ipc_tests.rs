@@ -317,7 +317,7 @@ async fn stale_progress_probe_withholds_pongs_and_server_disconnects() {
     let marker = tokio::spawn(async move {
         loop {
             marking_probe.mark();
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     });
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -338,11 +338,18 @@ async fn resumed_progress_probe_before_timeout_keeps_alive() {
     let client_config = Some(config().with_progress(probe.clone()));
     let (_server, client, handle) = start_connected(Some(config()), client_config, false).await;
 
-    // Long pauses, each safely inside the 600ms idle window, with marks
-    // resumed before the probe would go stale: connection stays up.
+    // Long pauses, each safely inside the peer's 600ms idle window. After
+    // each pause, stamping resumes periodically for 120ms, longer than
+    // the 50ms ping cadence, so at least two server pings land while the
+    // probe is fresh and refresh the peer well inside its window. A
+    // single point-in-time mark would leave a freshness window exactly
+    // one ping wide and race the next ping's arrival jitter.
     for _ in 0..3 {
         tokio::time::sleep(Duration::from_millis(450)).await;
-        probe.mark();
+        for _ in 0..8 {
+            probe.mark();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
     assert!(client.is_connected());
     assert!(handle.is_connected());
