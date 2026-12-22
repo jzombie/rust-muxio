@@ -511,10 +511,10 @@ mod tests {
     fn stale_probe_suppresses_outbound_pings_but_not_timeout() {
         use super::super::ProgressProbe;
         let probe = ProgressProbe::new();
-        let config = KeepaliveConfig::new(Duration::from_millis(20), Duration::from_millis(100))
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
             .with_progress(probe.clone());
         let state = KeepaliveState::new();
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(1100));
         // Probe is stale AND the peer is silent: timeout wins.
         assert!(matches!(
             state.tick(&config),
@@ -527,7 +527,7 @@ mod tests {
         // Marking the probe releases the next ping once the peer has
         // been silent for at least `ping_interval` again.
         probe.mark();
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(110));
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
     }
 
@@ -574,10 +574,10 @@ mod tests {
     fn stale_probe_deadline_wakes_within_tick_duration_for_recovery() {
         use super::super::ProgressProbe;
         let probe = ProgressProbe::new();
-        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_millis(300))
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
             .with_progress(probe.clone());
         // Let the probe go stale before sampling the deadline.
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(Duration::from_millis(1100));
         let state = KeepaliveState::new();
         assert!(config.progress_is_stale());
         let deadline = state.next_deadline(&config);
