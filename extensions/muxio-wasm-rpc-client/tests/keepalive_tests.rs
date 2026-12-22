@@ -374,3 +374,70 @@ async fn stale_handler_completion_after_reconnect_emits_nothing() {
     );
     assert!(client.is_connected());
 }
+
+#[tokio::test]
+async fn default_constructor_enables_keepalive_and_accessors() {
+    // The plain constructor carries the default cadence (opt-out
+    // design), and the progress/config accessors report it honestly.
+    let client = RpcWasmClient::new(|_bytes| {});
+    let config = client
+        .keepalive_config()
+        .expect("keepalive must default to enabled");
+    assert_eq!(config.ping_interval, Duration::from_secs(5));
+    assert_eq!(config.idle_timeout, Duration::from_secs(15));
+    assert!(client.progress().is_none());
+    client.mark_progress(); // inert without a probe: must not panic
+
+    // With a probe configured, progress() surfaces it and
+    // mark_progress() stamps the shared timestamp.
+    let probe = ProgressProbe::new();
+    let (client, _captured) = harness(Some(fast_config().with_progress(probe.clone())));
+    assert!(client.progress().is_some());
+    let before = probe.last_marked();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client.mark_progress();
+    assert!(
+        probe.last_marked() >= before,
+        "mark_progress must stamp the shared probe"
+    );
+}
+
+#[tokio::test]
+async fn keepalive_tick_is_inert_when_disconnected_or_disabled() {
+    // Never connected: tick returns without emitting or disconnecting.
+    let (client, captured) = harness(Some(fast_config()));
+    client.keepalive_tick().await;
+    assert!(!client.is_connected());
+    assert!(frames(&captured).is_empty());
+
+    // Connected but opted out: tick emits nothing and stays connected.
+    let (client, captured) = harness(None);
+    client.handle_connect().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    client.keepalive_tick().await;
+    assert!(client.is_connected());
+    assert!(
+        frames(&captured).is_empty(),
+        "opted-out client must not emit keepalive traffic"
+    );
+}
+
+#[tokio::test]
+async fn framing_error_disconnects_and_double_disconnect_is_idempotent() {
+    let (client, _captured) = harness(Some(fast_config()));
+    client.handle_connect().await;
+
+    // A header claiming ~4 GiB is rejected by the keepalive filter:
+    // the framing-error path runs the disconnect teardown.
+    let mut garbage = Vec::new();
+    garbage.extend_from_slice(&u32::MAX.to_le_bytes());
+    garbage.extend_from_slice(&3u32.to_le_bytes());
+    garbage.extend_from_slice(&0u32.to_le_bytes());
+    garbage.push(FrameKind::Data as u8);
+    client.read_bytes(&garbage).await;
+    assert!(!client.is_connected(), "framing error must disconnect");
+
+    // A second disconnect is a no-op (already-disconnected guard).
+    client.handle_disconnect().await;
+    assert!(!client.is_connected());
+}

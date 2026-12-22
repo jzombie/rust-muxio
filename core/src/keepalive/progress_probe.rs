@@ -95,4 +95,19 @@ mod tests {
         assert!(!probe.is_stale(Duration::from_secs(60)));
         assert!(probe.elapsed() < Duration::from_secs(60));
     }
+
+    #[test]
+    fn default_probe_is_fresh() {
+        let probe = ProgressProbe::default();
+        assert!(!probe.is_stale(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn debug_output_names_the_elapsed_field() {
+        let rendered = format!("{:?}", ProgressProbe::new());
+        assert!(
+            rendered.contains("ProgressProbe") && rendered.contains("elapsed"),
+            "unexpected Debug output: {rendered}"
+        );
+    }
 }

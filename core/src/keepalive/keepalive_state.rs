@@ -596,6 +596,26 @@ mod tests {
     }
 
     #[test]
+    fn default_state_is_fresh_and_idle() {
+        let state = KeepaliveState::default();
+        assert!(!state.ping_outstanding());
+        assert_eq!(state.tick(&test_config()), KeepaliveTick::Idle);
+    }
+
+    #[test]
+    fn on_pong_ignores_malformed_payloads() {
+        // Payloads shorter than a token cannot clear (or corrupt) any
+        // outstanding streak: they are dropped before touching state.
+        let state = KeepaliveState::new();
+        state.on_pong(&[]);
+        state.on_pong(&[1, 2, 3]);
+        assert!(!state.ping_outstanding());
+        // A well-formed token with nothing outstanding is likewise a no-op.
+        state.on_pong(&7u32.to_le_bytes());
+        assert!(!state.ping_outstanding());
+    }
+
+    #[test]
     fn reset_clears_outstanding_and_restarts_idle_window() {
         let state = KeepaliveState::new();
         let config = test_config();

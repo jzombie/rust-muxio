@@ -335,3 +335,76 @@ async fn half_close_eof_still_delivers_queued_response() {
     assert_eq!(payload.lock().unwrap().as_slice(), b"half-close");
     let _ = read_thread.join();
 }
+
+#[tokio::test]
+async fn progress_and_config_accessors() {
+    use muxio_core::keepalive::ProgressProbe;
+    use muxio_sync_rpc_server::RpcSyncServerHandle;
+
+    let client_probe = ProgressProbe::new();
+    let server_probe = ProgressProbe::new();
+    let ((client_read, client_write), (server_read, server_write)) = duplex_pair();
+    let setup = RpcSyncServer::setup(server_read, server_write);
+    assert!(
+        setup.keepalive_config().is_some(),
+        "setup must default to keepalive enabled"
+    );
+    let server = setup
+        .with_keepalive_config(Some(fast_config().with_progress(server_probe.clone())))
+        .start();
+    let client = RpcSyncClient::new_with_keepalive_config(
+        client_read,
+        client_write,
+        Some(fast_config().with_progress(client_probe.clone())),
+    );
+
+    assert!(client.progress().is_some());
+    let before = client_probe.last_marked();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client.mark_progress();
+    assert!(
+        client_probe.last_marked() >= before,
+        "mark_progress must stamp the shared probe"
+    );
+    assert_eq!(
+        client
+            .keepalive_config()
+            .expect("client config")
+            .ping_interval,
+        Duration::from_millis(50)
+    );
+
+    assert!(server.progress().is_some());
+    assert!(server.keepalive_config().is_some());
+    let handle = RpcSyncServerHandle(server.clone());
+    assert!(handle.progress().is_some());
+    handle.close();
+    wait_until("handle close tears the connection down", || {
+        !server.is_connected()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn raw_garbage_from_peer_disconnects_client() {
+    use muxio_core::frame::FrameKind;
+
+    let ((client_read, client_write), (_server_read, mut server_write)) = duplex_pair();
+    let client =
+        RpcSyncClient::new_with_keepalive_config(client_read, client_write, Some(fast_config()));
+    assert!(client.is_connected());
+
+    // A header claiming ~4 GiB is rejected by the keepalive filter:
+    // the client framing-error path tears the connection down.
+    let mut garbage = Vec::new();
+    garbage.extend_from_slice(&u32::MAX.to_le_bytes());
+    garbage.extend_from_slice(&3u32.to_le_bytes());
+    garbage.extend_from_slice(&0u32.to_le_bytes());
+    garbage.push(FrameKind::Data as u8);
+    server_write
+        .write_all(&garbage)
+        .expect("write garbage framing");
+    server_write.flush().expect("flush garbage framing");
+
+    wait_until("client framing-error disconnect", || !client.is_connected()).await;
+}

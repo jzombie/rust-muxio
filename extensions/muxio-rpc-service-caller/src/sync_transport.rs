@@ -302,4 +302,36 @@ mod tests {
         assert_eq!(queue.pop().as_deref(), Some(b"data-1".as_ref()));
         assert_eq!(queue.pop().as_deref(), Some(b"data-2".as_ref()));
     }
+
+    #[test]
+    fn control_pushes_after_finish_or_abort_are_dropped() {
+        let finished = WriteQueue::new();
+        finished.finish();
+        finished.push_control(b"late pong".to_vec());
+        assert_eq!(finished.pop(), None);
+
+        let aborted = WriteQueue::new();
+        aborted.abort();
+        aborted.push_control(b"late pong".to_vec());
+        assert_eq!(aborted.pop(), None);
+    }
+
+    #[test]
+    fn wait_with_zero_timeout_returns_immediately() {
+        let signal = MonitorSignal::new();
+        assert!(!signal.wait(Some(Duration::ZERO)));
+        assert!(!signal.is_terminated());
+    }
+
+    #[test]
+    fn default_queue_and_signal_behave_like_new() {
+        let queue = WriteQueue::default();
+        queue.push_data(b"data".to_vec());
+        assert_eq!(queue.pop().as_deref(), Some(b"data".as_ref()));
+
+        let signal = MonitorSignal::default();
+        assert!(!signal.wait(Some(Duration::ZERO)));
+        signal.notify();
+        assert!(signal.wait(Some(Duration::ZERO)));
+    }
 }

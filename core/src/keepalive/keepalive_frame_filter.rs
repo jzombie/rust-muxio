@@ -382,4 +382,93 @@ mod tests {
         });
         assert_eq!(filter.feed(&ping), Err(FrameDecodeError::CorruptFrame));
     }
+
+    #[test]
+    fn default_filter_behaves_like_new() {
+        let mut filter = KeepaliveFrameFilter::default();
+        let (forwarded, controls) = filter.feed(&encode_keepalive_ping(4)).expect("feed");
+        assert!(forwarded.is_empty());
+        assert_eq!(controls.len(), 1);
+    }
+
+    #[test]
+    fn stripped_ping_then_trailing_partial_buffers_remainder() {
+        // Assembly is already underway (a ping was stripped) when the
+        // chunk ends mid-frame: the partial tail must buffer, not drop.
+        let mut filter = KeepaliveFrameFilter::new();
+        let data = data_frame(b"hello");
+        let mut chunk = encode_keepalive_ping(1);
+        chunk.extend_from_slice(&data[..5]);
+        let (forwarded, controls) = filter.feed(&chunk).expect("feed ping + partial");
+        assert!(forwarded.is_empty());
+        assert_eq!(controls.len(), 1);
+        assert_eq!(filter.buffered_len(), 5);
+
+        let (forwarded, controls) = filter.feed(&data[5..]).expect("feed rest of data");
+        assert_eq!(forwarded, data);
+        assert!(controls.is_empty());
+    }
+
+    #[test]
+    fn non_keepalive_ping_after_stripped_ping_forwards_as_data() {
+        // Once assembly starts (first control stripped), a subsequent
+        // Ping-kind frame on a regular stream is copied out as data.
+        let mut filter = KeepaliveFrameFilter::new();
+        let regular = FrameCodec::encode(&Frame {
+            stream_id: 7,
+            seq_id: 0,
+            kind: FrameKind::Ping,
+            payload: 1u32.to_le_bytes().to_vec(),
+        });
+        let mut chunk = encode_keepalive_ping(2);
+        chunk.extend_from_slice(&regular);
+        let (forwarded, controls) = filter.feed(&chunk).expect("feed");
+        assert_eq!(forwarded, regular);
+        assert_eq!(controls.len(), 1);
+    }
+
+    #[test]
+    fn buffered_completion_of_non_keepalive_ping_forwards_as_data() {
+        // The buffered-drain path past a split chunk: a Ping-kind
+        // frame on a regular stream completes across feeds and must
+        // forward whole, not strip.
+        let mut filter = KeepaliveFrameFilter::new();
+        let regular = FrameCodec::encode(&Frame {
+            stream_id: 7,
+            seq_id: 0,
+            kind: FrameKind::Ping,
+            payload: 9u32.to_le_bytes().to_vec(),
+        });
+        let (forwarded, controls) = filter.feed(&regular[..5]).expect("feed partial");
+        assert!(forwarded.is_empty());
+        assert!(controls.is_empty());
+        let (forwarded, controls) = filter.feed(&regular[5..]).expect("feed rest");
+        assert_eq!(forwarded, regular);
+        assert!(controls.is_empty());
+    }
+
+    #[test]
+    fn buffered_oversized_completion_errors_and_clears_buffer() {
+        // A header claiming an oversized payload, split across chunks:
+        // the completing feed errors from the buffered path, which
+        // must clear the buffer so the stream can resync on the next
+        // valid frame instead of wedging on the poisoned prefix.
+        let mut filter = KeepaliveFrameFilter::new();
+        let mut header = Vec::new();
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.push(FrameKind::Data as u8);
+        let (forwarded, controls) = filter.feed(&header[..5]).expect("feed partial header");
+        assert!(forwarded.is_empty());
+        assert!(controls.is_empty());
+        assert_eq!(
+            filter.feed(&header[5..]),
+            Err(FrameDecodeError::CorruptFrame)
+        );
+        assert_eq!(filter.buffered_len(), 0);
+        let data = data_frame(b"after error");
+        let (forwarded, _) = filter.feed(&data).expect("feed after error");
+        assert_eq!(forwarded, data);
+    }
 }

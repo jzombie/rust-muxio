@@ -138,3 +138,64 @@ where
 
     (data_tx, control_tx, handle)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[allow(clippy::type_complexity)]
+    fn recording_handler() -> (
+        Arc<Mutex<Vec<u32>>>,
+        impl Fn(u32) -> std::future::Ready<Result<(), ()>> + Send + 'static,
+    ) {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let sink = received.clone();
+        (received, move |msg: u32| {
+            sink.lock().unwrap().push(msg);
+            std::future::ready(Ok(()))
+        })
+    }
+
+    async fn await_finished(handle: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("priority write loop must exit")
+            .expect("priority write loop task panicked");
+    }
+
+    #[tokio::test]
+    async fn handler_error_exits_the_loop() {
+        let (data_tx, _control_tx, handle) =
+            spawn_priority_write_loop(|_msg: u32| std::future::ready(Err(())));
+        data_tx.send(1).expect("send data");
+        await_finished(handle).await;
+    }
+
+    #[tokio::test]
+    async fn data_close_first_still_drains_control_then_exits() {
+        let (received, handler) = recording_handler();
+        let (data_tx, control_tx, handle) = spawn_priority_write_loop(handler);
+        drop(data_tx);
+        // Let the loop observe the data close (Retry) before the
+        // control item arrives, so the close-ordering paths are
+        // exercised deterministically rather than by spawn timing.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control_tx.send(42).expect("send control after data closed");
+        drop(control_tx);
+        await_finished(handle).await;
+        assert_eq!(*received.lock().unwrap(), vec![42]);
+    }
+
+    #[tokio::test]
+    async fn control_close_first_still_drains_data_then_exits() {
+        let (received, handler) = recording_handler();
+        let (data_tx, control_tx, handle) = spawn_priority_write_loop(handler);
+        drop(control_tx);
+        data_tx.send(7).expect("send data after control closed");
+        drop(data_tx);
+        await_finished(handle).await;
+        assert_eq!(*received.lock().unwrap(), vec![7]);
+    }
+}

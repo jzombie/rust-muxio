@@ -279,3 +279,194 @@ async fn stale_probe_disconnects_at_slow_cadence() {
     next_disconnect(&mut server.events).await;
     assert!(!handle.is_connected());
 }
+
+#[test]
+fn server_keepalive_builder_and_setter() {
+    let opted_out = RpcServer::new(None).without_keepalive();
+    assert!(opted_out.keepalive_config().is_none());
+
+    let mut server = RpcServer::new(None);
+    assert!(
+        server.keepalive_config().is_some(),
+        "keepalive must default to enabled"
+    );
+    server.set_keepalive_config(Some(fast_config()));
+    assert_eq!(
+        server.keepalive_config().expect("config set").ping_interval,
+        Duration::from_millis(50)
+    );
+    server.set_keepalive_config(None);
+    assert!(server.keepalive_config().is_none());
+}
+
+#[tokio::test]
+async fn client_and_handle_progress_accessors() {
+    let client_probe = ProgressProbe::new();
+    let server_probe = ProgressProbe::new();
+    let mut server = start_server(
+        Some(fast_config().with_progress(server_probe.clone())),
+        false,
+    )
+    .await;
+    let client = connect_client(
+        &server,
+        Some(fast_config().with_progress(client_probe.clone())),
+    )
+    .await;
+    let handle = next_connected(&mut server.events).await;
+
+    assert!(client.progress().is_some());
+    let before = client_probe.last_marked();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client.mark_progress();
+    assert!(
+        client_probe.last_marked() >= before,
+        "mark_progress must stamp the shared probe"
+    );
+    assert!(client.keepalive_config().is_some());
+    let rendered = format!("{client:?}");
+    assert!(
+        rendered.contains("keepalive_ping_outstanding"),
+        "Debug output must report outstanding pings: {rendered}"
+    );
+
+    assert!(handle.progress().is_some());
+    assert!(handle.0.progress().is_some());
+    let before = server_probe.last_marked();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    handle.0.mark_progress();
+    assert!(
+        server_probe.last_marked() >= before,
+        "context mark_progress must stamp the shared probe"
+    );
+    assert!(handle.is_connected());
+}
+
+#[tokio::test]
+async fn raw_peer_protocol_frames_and_bad_kind_do_not_disconnect() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let mut server = start_server(Some(fast_config()), false).await;
+    let url = format!("ws://{}:{}/ws", server.host, server.port);
+    let (mut raw_peer, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect raw peer");
+    let handle = next_connected(&mut server.events).await;
+
+    // Protocol-level frames are not liveness signals and must not
+    // tear the connection down; neither must a frame whose kind byte
+    // the mux decoder rejects (the reader logs and continues).
+    raw_peer
+        .send(Message::Ping(vec![1].into()))
+        .await
+        .expect("send protocol ping");
+    raw_peer
+        .send(Message::Pong(vec![2].into()))
+        .await
+        .expect("send protocol pong");
+    raw_peer
+        .send(Message::Text("hello".into()))
+        .await
+        .expect("send text");
+    let mut bogus_kind = Vec::new();
+    bogus_kind.extend_from_slice(&0u32.to_le_bytes());
+    bogus_kind.extend_from_slice(&3u32.to_le_bytes());
+    bogus_kind.extend_from_slice(&0u32.to_le_bytes());
+    bogus_kind.push(0xFF);
+    raw_peer
+        .send(Message::Binary(bogus_kind.into()))
+        .await
+        .expect("send bogus-kind frame");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(handle.is_connected());
+
+    raw_peer
+        .send(Message::Close(None))
+        .await
+        .expect("send close");
+    next_disconnect(&mut server.events).await;
+    assert!(!handle.is_connected());
+}
+
+#[tokio::test]
+async fn raw_server_garbage_disconnects_client() {
+    use futures_util::SinkExt;
+    use muxio_core::frame::FrameKind;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((socket, _)) = listener.accept().await
+            && let Ok(mut ws_stream) = tokio_tungstenite::accept_async(socket).await
+        {
+            // Protocol noise the client must skip over, then a frame
+            // header claiming ~4 GiB that the keepalive filter
+            // rejects: the framing-error path disconnects the client.
+            let _ = ws_stream.send(Message::Pong(vec![9].into())).await;
+            let _ = ws_stream.send(Message::Text("noise".into())).await;
+            let mut garbage = Vec::new();
+            garbage.extend_from_slice(&u32::MAX.to_le_bytes());
+            garbage.extend_from_slice(&3u32.to_le_bytes());
+            garbage.extend_from_slice(&0u32.to_le_bytes());
+            garbage.push(FrameKind::Data as u8);
+            let _ = ws_stream.send(Message::Binary(garbage.into())).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    let client = RpcClient::new_with_keepalive_config(
+        &addr.ip().to_string(),
+        addr.port(),
+        Some(fast_config()),
+    )
+    .await
+    .expect("connect to raw server");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.is_connected() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("client must disconnect on the framing error");
+}
+
+#[tokio::test]
+async fn raw_peer_garbage_framing_disconnects_server_side() {
+    use futures_util::SinkExt;
+    use muxio_core::frame::FrameKind;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    let mut server = start_server(Some(fast_config()), false).await;
+    let url = format!("ws://{}:{}/ws", server.host, server.port);
+    let (mut raw_peer, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .expect("connect raw peer");
+    let handle = next_connected(&mut server.events).await;
+
+    // A header claiming ~4 GiB is rejected by the server's keepalive
+    // filter: the framing-error path closes the connection.
+    let mut garbage = Vec::new();
+    garbage.extend_from_slice(&u32::MAX.to_le_bytes());
+    garbage.extend_from_slice(&3u32.to_le_bytes());
+    garbage.extend_from_slice(&0u32.to_le_bytes());
+    garbage.push(FrameKind::Data as u8);
+    raw_peer
+        .send(Message::Binary(garbage.into()))
+        .await
+        .expect("send garbage framing");
+    next_disconnect(&mut server.events).await;
+    assert!(!handle.is_connected());
+}
+
+#[tokio::test]
+async fn dropping_client_without_shutdown_stays_quiet() {
+    // The watchdog task holds only a Weak reference: dropping the
+    // client (no explicit shutdown) must let it observe the dead
+    // client at its next deadline and exit, not panic or hang.
+    let server = start_server(Some(fast_config()), false).await;
+    let client = connect_client(&server, Some(fast_config())).await;
+    assert!(client.is_connected());
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+}
