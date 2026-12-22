@@ -1,0 +1,199 @@
+name: fuzz
+
+permissions:
+    contents: read
+
+on:
+    pull_request:
+        paths:
+            - "core/**"
+            - "fuzz/**"
+            - ".github/workflows/fuzz.yml"
+    push:
+        branches: [main]
+        paths:
+            - "core/**"
+            - "fuzz/**"
+            - ".github/workflows/fuzz.yml"
+    # Weekly long run: 30 minutes per target (matrix jobs run in parallel).
+    schedule:
+        - cron: "17 3 * * 1"
+    workflow_dispatch:
+        inputs:
+            seconds:
+                description: "Fuzzing seconds per target (integer, 1-1800)"
+                default: "60"
+                type: string
+
+# Cancel superseded PR runs only; scheduled long runs are never cancelled
+# by unrelated pushes to main.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    fuzz:
+        name: fuzz (${{ matrix.target }})
+        runs-on: ubuntu-latest
+        # Longest budget is the 1800s weekly run; build time fits
+        # comfortably inside 45 minutes, manual dispatch is capped
+        # at the same 1800s.
+        timeout-minutes: 45
+
+        strategy:
+            fail-fast: false
+            matrix:
+                target:
+                    - frame_codec
+                    - frame_mux_stream_decoder
+                    - keepalive_frame_filter
+                    - protocol_pipeline
+                    - rpc_stream_decoder
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            # cargo-fuzz builds with `-Zsanitizer=address` and `--build-std`,
+            # so it needs nightly Rust plus the rust-src component.
+            - name: Install Rust (nightly)
+              uses: dtolnay/rust-toolchain@nightly
+              with:
+                  components: rust-src
+
+            - name: Install cargo-fuzz
+              uses: taiki-e/install-action@v2
+              with:
+                  tool: cargo-fuzz
+
+            # The cache key must include the nightly compiler version:
+            # nightly rolls daily, and an exact key hit would otherwise
+            # restore stale `--build-std` artifacts built by a previous
+            # compiler (and `actions/cache` never re-saves on an exact
+            # hit, so the rebuilt artifacts would be discarded).
+            - name: Capture nightly compiler version
+              id: rustc
+              shell: bash
+              run: echo "hash=$(rustc +nightly -Vv | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+            - name: Cache fuzz build artifacts
+              uses: actions/cache@v4
+              with:
+                  path: |
+                      ~/.cargo/registry/index/
+                      ~/.cargo/registry/cache/
+                      fuzz/target/
+                  key: ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('fuzz/Cargo.lock', 'fuzz/Cargo.toml', 'core/Cargo.toml') }}-${{ steps.rustc.outputs.hash }}
+                  restore-keys: |
+                      ${{ runner.os }}-fuzz-${{ matrix.target }}-
+
+            # Restore the latest corpus on every run (prefix match on
+            # the run-scoped key) so coverage grows evolutionarily.
+            # Saving is split out below and gated to non-PR runs:
+            # PR-scoped caches are invisible to other branches, so
+            # per-PR saves only churn the repository cache quota and
+            # can evict the `--build-std` build cache.
+            - name: Restore fuzz corpus
+              uses: actions/cache/restore@v4
+              with:
+                  path: fuzz/corpus/${{ matrix.target }}
+                  key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+                  restore-keys: |
+                      ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-
+
+            # Validate strictly before anything reaches $GITHUB_ENV:
+            # only a plain positive integer (<= 1800) is accepted, so
+            # a crafted input cannot inject extra variables via
+            # newlines or pass garbage to `-max_total_time`.
+            - name: Determine fuzzing budget
+              env:
+                  EVENT_NAME: ${{ github.event_name }}
+                  INPUT_SECONDS: ${{ inputs.seconds }}
+              run: |
+                  if [ "$EVENT_NAME" = "schedule" ]; then
+                    FUZZ_SECONDS=1800
+                  elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+                    if ! [[ "$INPUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || [ "$INPUT_SECONDS" -gt 1800 ]; then
+                      echo "seconds must be an integer between 1 and 1800" >&2
+                      exit 1
+                    fi
+                    FUZZ_SECONDS="$INPUT_SECONDS"
+                  else
+                    FUZZ_SECONDS=60
+                  fi
+                  echo "FUZZ_SECONDS=$FUZZ_SECONDS" >> "$GITHUB_ENV"
+
+            # Copy (never pass as a corpus argument): cargo-fuzz/libFuzzer
+            # writes newly discovered corpus units into the first corpus
+            # directory, which would pollute the checked-in seeds. The
+            # guarded loop tolerates a missing or empty seed directory,
+            # where a bare `cp dir/*` would fail on the unmatched glob.
+            - name: Seed corpus
+              run: |
+                  mkdir -p "fuzz/corpus/${{ matrix.target }}"
+                  for seed in "fuzz/seeds/${{ matrix.target }}"/*; do
+                    [ -e "$seed" ] || continue
+                    cp "$seed" "fuzz/corpus/${{ matrix.target }}/"
+                  done
+
+            # Explicit host target: cargo-fuzz defaults to
+            # `x86_64-unknown-linux-musl` on Linux, where ASan rejects
+            # the statically linked libc (and the musl std is not
+            # installed). The gnu host triple builds out of the box.
+            - name: Fuzz ${{ matrix.target }}
+              run: |
+                  cargo +nightly fuzz run --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" ${{ matrix.target }} -- -dict=fuzz/muxio.dict -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10
+
+            # Minimize before saving so redundant corpus units do not
+            # accumulate across runs and consume startup budget
+            # replaying duplicate paths. The script stages through a
+            # space-free temp dir: `cargo fuzz cmin` breaks whenever
+            # the checkout path contains a space (libFuzzer merge
+            # splits paths on whitespace).
+            - name: Minimize corpus
+              if: github.event_name != 'pull_request'
+              run: bash fuzz/minimize-corpus.sh ${{ matrix.target }}
+
+            - name: Save fuzz corpus
+              if: github.event_name != 'pull_request'
+              uses: actions/cache/save@v4
+              with:
+                  path: fuzz/corpus/${{ matrix.target }}
+                  key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+            - name: Upload fuzz artifacts and corpus
+              if: failure()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: fuzz-${{ matrix.target }}
+                  path: |
+                      fuzz/artifacts/${{ matrix.target }}/
+                      fuzz/corpus/${{ matrix.target }}/
+                  if-no-files-found: ignore
+                  retention-days: 30
+
+    # `fuzz/` is a standalone workspace, so the root workspace lint
+    # jobs never see it; check it here with the same nightly toolchain
+    # the fuzz jobs use.
+    lint-fuzz:
+        name: fuzz lint
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v7
+
+            - name: Install Rust (nightly)
+              uses: dtolnay/rust-toolchain@nightly
+              with:
+                  components: rustfmt, clippy
+
+            # `-p` scopes to the fuzz crate: `--all` would expand
+            # through the `muxio-core` path dependency into the root
+            # workspace (whose generated test files are not formatted).
+            - name: Check formatting
+              run: cargo +nightly fmt --manifest-path fuzz/Cargo.toml -p muxio-core-fuzz -- --check
+
+            - name: Run Clippy
+              run: cargo +nightly clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings

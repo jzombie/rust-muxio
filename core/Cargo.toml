@@ -8,9 +8,20 @@ repository.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# `std::time::Instant::now()` panics on `wasm32-unknown-unknown`;
+# keepalive uses a tiny internal monotonic clock backed by
+# `Performance.now()` (via `wasm-bindgen` extern) on that target only.
+# The gate must stay `target_os = "unknown"`: `wasm32-wasip1`/`wasip2`
+# have a working `std` clock and no `wasm-bindgen` JS post-processing.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = "0.2"
+
 [dependencies]
 once_cell.workspace = true
 tracing.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"
 
 [lints]
 workspace = true

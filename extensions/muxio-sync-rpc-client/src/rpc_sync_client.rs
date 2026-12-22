@@ -1,4 +1,10 @@
-use muxio_core::{frame::FrameDecodeError, rpc::RpcDispatcher};
+use muxio_core::frame::FrameDecodeError;
+use muxio_core::keepalive::{
+    KeepaliveConfig, KeepaliveFrame, KeepaliveFrameFilter, KeepaliveState, KeepaliveTick,
+    ProgressProbe, encode_keepalive_pong,
+};
+use muxio_core::rpc::RpcDispatcher;
+use muxio_rpc_service_caller::sync_transport::{MonitorSignal, WriteQueue};
 use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
 use muxio_rpc_service_endpoint::{RpcServiceEndpoint, RpcServiceEndpointInterface};
 use std::{
@@ -8,7 +14,6 @@ use std::{
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
 };
 use tokio::sync::Mutex;
@@ -28,10 +33,79 @@ type RpcTransportStateChangeHandler =
 pub struct RpcSyncClient {
     dispatcher: Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
     endpoint: Arc<RpcServiceEndpoint<()>>,
-    emit_tx: mpsc::Sender<Vec<u8>>,
+    emit_tx: WriteQueue,
     state_change_handler: RpcTransportStateChangeHandler,
     is_connected: Arc<AtomicBool>,
     child: Arc<StdMutex<Option<Child>>>,
+    keepalive_config: Option<KeepaliveConfig>,
+    /// Retained so `Drop` can wake the monitor thread immediately
+    /// (latched notification) instead of leaving it parked until the
+    /// next tick.
+    monitor_signal: MonitorSignal,
+}
+
+/// Bundled reader-thread inputs (keeps `spawn_reader` under the
+/// argument-count lint).
+struct ReaderConfig {
+    reader: Box<dyn Read + Send + 'static>,
+    dispatcher: Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
+    endpoint: Arc<RpcServiceEndpoint<()>>,
+    emit_tx: WriteQueue,
+    is_connected: Arc<AtomicBool>,
+    disconnect_error: Arc<StdMutex<Option<String>>>,
+    state_change_handler: RpcTransportStateChangeHandler,
+    keepalive_state: Arc<KeepaliveState>,
+    keepalive_config: Option<KeepaliveConfig>,
+    monitor_signal: MonitorSignal,
+}
+
+/// Exactly-once teardown shared by the reader thread (EOF) and the
+/// monitor thread (keepalive idle timeout). The `is_connected` swap is
+/// the token. `blocking_lock` is safe: callers are std threads, never a
+/// runtime thread (contrast `Drop`, which uses `try_lock`).
+#[allow(clippy::too_many_arguments)]
+fn run_teardown(
+    is_connected: &Arc<AtomicBool>,
+    disconnect_error: &Arc<StdMutex<Option<String>>>,
+    state_change_handler: &RpcTransportStateChangeHandler,
+    dispatcher: &Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
+    write_queue: &WriteQueue,
+    monitor_signal: &MonitorSignal,
+    graceful: bool,
+) {
+    if !is_connected.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // Wake the monitor (latched — it may be the caller, or may not
+    // have parked yet) and shut the write queue down: drained on
+    // clean EOF (half-close responses still deliver), discarded on
+    // timeout/framing errors.
+    monitor_signal.notify();
+    if graceful {
+        write_queue.finish();
+    } else {
+        write_queue.abort();
+    }
+    let guard = state_change_handler.blocking_lock();
+    if let Some(handler) = guard.as_ref() {
+        handler(RpcTransportState::Disconnected);
+    }
+    drop(guard);
+    let err = disconnect_error
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone()
+        .map(FrameDecodeError::Transport)
+        .unwrap_or(FrameDecodeError::ReadAfterCancel);
+    futures_executor::block_on(dispatcher.lock()).fail_all_pending_requests(err);
+}
+
+fn set_disconnect_error(disconnect_error: &Arc<StdMutex<Option<String>>>, message: &str) {
+    if let Ok(mut guard) = disconnect_error.lock()
+        && guard.is_none()
+    {
+        *guard = Some(message.to_string());
+    }
 }
 
 impl fmt::Debug for RpcSyncClient {
@@ -52,6 +126,10 @@ impl Drop for RpcSyncClient {
             let _ = child.wait();
         }
         self.shutdown_sync();
+        // Wake the monitor immediately (latched) and discard queued
+        // writes: drop is abortive teardown, not a half-close drain.
+        self.monitor_signal.notify();
+        self.emit_tx.abort();
     }
 }
 
@@ -63,46 +141,79 @@ impl RpcSyncClient {
         reader: Box<dyn Read + Send + 'static>,
         writer: Box<dyn Write + Send + 'static>,
     ) -> Arc<Self> {
+        Self::new_with_keepalive_config(reader, writer, Some(KeepaliveConfig::default()))
+    }
+
+    /// Attach with an explicit keepalive configuration (see
+    /// [`KeepaliveConfig`]): a monitor thread sends pings and tears the
+    /// client down through the usual disconnect path when the peer is
+    /// silent beyond `idle_timeout`.
+    pub fn new_with_keepalive_config(
+        reader: Box<dyn Read + Send + 'static>,
+        writer: Box<dyn Write + Send + 'static>,
+        keepalive_config: Option<KeepaliveConfig>,
+    ) -> Arc<Self> {
         let dispatcher = Arc::new(Mutex::new(RpcDispatcher::new()));
         let endpoint = Arc::new(RpcServiceEndpoint::new());
         let state_change_handler: RpcTransportStateChangeHandler = Arc::new(Mutex::new(None));
         let is_connected = Arc::new(AtomicBool::new(true));
         let disconnect_error = Arc::new(StdMutex::new(None::<String>));
-        let (emit_tx, emit_rx) = mpsc::channel::<Vec<u8>>();
+        let write_queue = WriteQueue::new();
+        let monitor_signal = MonitorSignal::new();
 
+        let writer_queue = write_queue.clone();
         std::thread::Builder::new()
             .name("muxio-sync-write".to_string())
             .spawn(move || {
                 let mut writer = writer;
-                for chunk in emit_rx {
-                    if writer.write_all(&chunk).is_err() {
-                        break;
-                    }
-                    if writer.flush().is_err() {
+                // Blocks on the queue (zero idle wakeups); teardown
+                // closes it, this thread then exits and drops
+                // `writer`, promptly EOF-ing the peer (and a spawned
+                // child's stdin).
+                while let Some(chunk) = writer_queue.pop() {
+                    if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
                         break;
                     }
                 }
             })
             .expect("sync writer thread spawn failed");
 
+        let keepalive_state = Arc::new(KeepaliveState::new());
         let client = Arc::new(Self {
             dispatcher: Arc::clone(&dispatcher),
             endpoint: Arc::clone(&endpoint),
-            emit_tx: emit_tx.clone(),
+            emit_tx: write_queue.clone(),
             state_change_handler: Arc::clone(&state_change_handler),
             is_connected: Arc::clone(&is_connected),
             child: Arc::new(StdMutex::new(None)),
+            keepalive_config: keepalive_config.clone(),
+            monitor_signal: monitor_signal.clone(),
         });
 
-        Self::spawn_reader(
+        if let Some(config) = &keepalive_config {
+            Self::spawn_monitor(
+                Arc::clone(&is_connected),
+                Arc::clone(&disconnect_error),
+                Arc::clone(&state_change_handler),
+                Arc::clone(&dispatcher),
+                write_queue.clone(),
+                Arc::clone(&keepalive_state),
+                config.clone(),
+                monitor_signal.clone(),
+            );
+        }
+        Self::spawn_reader(ReaderConfig {
             reader,
             dispatcher,
             endpoint,
-            emit_tx,
-            Arc::clone(&is_connected),
-            Arc::clone(&disconnect_error),
-            Arc::clone(&state_change_handler),
-        );
+            emit_tx: write_queue,
+            is_connected,
+            disconnect_error,
+            state_change_handler,
+            keepalive_state,
+            keepalive_config,
+            monitor_signal,
+        });
         client
     }
 
@@ -115,6 +226,16 @@ impl RpcSyncClient {
     /// Spawn `program` with `args` plus piped stdio and attach to the
     /// child halves. The child is killed on client drop.
     pub fn spawn(program: &str, args: &[&str]) -> Result<Arc<Self>, std::io::Error> {
+        Self::spawn_with_keepalive_config(program, args, Some(KeepaliveConfig::default()))
+    }
+
+    /// [`spawn`](Self::spawn) with an explicit keepalive configuration.
+    /// `spawn` itself uses `KeepaliveConfig::default()` (enabled).
+    pub fn spawn_with_keepalive_config(
+        program: &str,
+        args: &[&str],
+        keepalive_config: Option<KeepaliveConfig>,
+    ) -> Result<Arc<Self>, std::io::Error> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -127,67 +248,184 @@ impl RpcSyncClient {
         let stdout: ChildStdout = child.stdout.take().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "child has no piped stdout")
         })?;
-        let client = Self::new(Box::new(stdout), Box::new(stdin));
+        let client =
+            Self::new_with_keepalive_config(Box::new(stdout), Box::new(stdin), keepalive_config);
         if let Ok(mut guard) = client.child.lock() {
             guard.replace(child);
         }
         Ok(client)
     }
 
-    fn spawn_reader(
-        mut reader: Box<dyn Read + Send + 'static>,
-        dispatcher: Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
-        endpoint: Arc<RpcServiceEndpoint<()>>,
-        emit_tx: mpsc::Sender<Vec<u8>>,
+    /// Monitor thread: ping/watchdog tick for the sync client. On idle
+    /// timeout it runs the shared exactly-once teardown (the reader
+    /// thread may be blocked indefinitely in a generic `Read` and can
+    /// never observe the timeout itself).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_monitor(
         is_connected: Arc<AtomicBool>,
         disconnect_error: Arc<StdMutex<Option<String>>>,
         state_change_handler: RpcTransportStateChangeHandler,
+        dispatcher: Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
+        write_queue: WriteQueue,
+        keepalive_state: Arc<KeepaliveState>,
+        config: KeepaliveConfig,
+        monitor_signal: MonitorSignal,
     ) {
+        std::thread::Builder::new()
+            .name("muxio-sync-keepalive".to_string())
+            .spawn(move || {
+                loop {
+                    if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
+                        break;
+                    }
+                    // Park until the state machine's exact next
+                    // deadline (next ping / timeout). Inbound frames
+                    // only move that deadline later, so they never
+                    // need to wake this monitor; an early wake ticks
+                    // `Idle` and recomputes. Zero idle wakeups.
+                    let wait = keepalive_state.next_deadline(&config);
+                    monitor_signal.wait(Some(wait));
+                    if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
+                        break;
+                    }
+                    match keepalive_state.tick(&config) {
+                        KeepaliveTick::TimedOut { idle_for } => {
+                            set_disconnect_error(
+                                &disconnect_error,
+                                &format!(
+                                    "keepalive idle timeout: no frame from peer for {idle_for:?}"
+                                ),
+                            );
+                            run_teardown(
+                                &is_connected,
+                                &disconnect_error,
+                                &state_change_handler,
+                                &dispatcher,
+                                &write_queue,
+                                &monitor_signal,
+                                false,
+                            );
+                            break;
+                        }
+                        KeepaliveTick::SendPing(bytes) => {
+                            write_queue.push_control(bytes);
+                        }
+                        KeepaliveTick::Idle => {}
+                    }
+                }
+            })
+            .expect("sync client monitor thread spawn failed");
+    }
+
+    fn spawn_reader(config: ReaderConfig) {
+        let ReaderConfig {
+            mut reader,
+            dispatcher,
+            endpoint,
+            emit_tx,
+            is_connected,
+            disconnect_error,
+            state_change_handler,
+            keepalive_state,
+            keepalive_config,
+            monitor_signal,
+        } = config;
         std::thread::Builder::new()
             .name("muxio-sync-read".to_string())
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
+                let mut keepalive_filter = KeepaliveFrameFilter::new();
+                // Clean EOF drains queued responses (half-close);
+                // framing/read errors abort the queue instead.
+                let mut graceful_eof = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
-                            if let Ok(mut guard) = disconnect_error.lock()
-                                && guard.is_none()
-                            {
-                                *guard = Some("unexpected EOF (transport closed)".to_string());
-                            }
+                            set_disconnect_error(
+                                &disconnect_error,
+                                "unexpected EOF (transport closed)",
+                            );
+                            graceful_eof = true;
                             break;
                         }
                         Ok(n) => {
-                            let emit_tx = emit_tx.clone();
-                            let mut dispatcher_guard =
-                                futures_executor::block_on(dispatcher.lock());
-                            let _ = futures_executor::block_on(endpoint.read_bytes(
-                                &mut dispatcher_guard,
-                                (),
-                                &buf[..n],
-                                move |chunk: &[u8]| {
-                                    let _ = emit_tx.send(chunk.to_vec());
-                                },
-                            ));
+                            keepalive_state.touch();
+                            let (data, controls) = match keepalive_filter.feed(&buf[..n]) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    set_disconnect_error(
+                                        &disconnect_error,
+                                        &format!("framing error: {error:?}"),
+                                    );
+                                    break;
+                                }
+                            };
+                            for control in controls {
+                                match control {
+                                    KeepaliveFrame::Ping { seq_id, payload } => {
+                                        let should_answer = keepalive_config
+                                            .as_ref()
+                                            .map(|c| c.should_answer_ping())
+                                            .unwrap_or(true);
+                                        if should_answer {
+                                            emit_tx.push_control(encode_keepalive_pong(
+                                                seq_id, &payload,
+                                            ));
+                                        }
+                                    }
+                                    KeepaliveFrame::Pong { payload } => {
+                                        keepalive_state.on_pong(&payload);
+                                    }
+                                }
+                            }
+                            if data.is_empty() {
+                                continue;
+                            }
+                            let emit_tx_clone = emit_tx.clone();
+                            let on_emit = move |chunk: &[u8]| {
+                                emit_tx_clone.push_data(chunk.to_vec());
+                            };
+                            // Three-stage dispatch (lock released while
+                            // handlers run) so a wedged handler stalls
+                            // pong generation here without deadlocking
+                            // the monitor thread's teardown.
+                            let requests = {
+                                let mut dispatcher_guard =
+                                    futures_executor::block_on(dispatcher.lock());
+                                futures_executor::block_on(endpoint.decode_bytes(
+                                    &mut dispatcher_guard,
+                                    (),
+                                    &data,
+                                    on_emit.clone(),
+                                ))
+                                .unwrap_or_default()
+                            };
+                            let responses =
+                                futures_executor::block_on(endpoint.run_handlers((), requests));
+                            if !responses.is_empty() {
+                                let mut dispatcher_guard =
+                                    futures_executor::block_on(dispatcher.lock());
+                                let _ = endpoint.send_responses(
+                                    &mut dispatcher_guard,
+                                    responses,
+                                    on_emit,
+                                );
+                            }
                         }
                         Err(_) => {
                             break;
                         }
                     }
                 }
-                if is_connected.swap(false, Ordering::SeqCst) {
-                    let guard = state_change_handler.blocking_lock();
-                    if let Some(handler) = guard.as_ref() {
-                        handler(RpcTransportState::Disconnected);
-                    }
-                    let err = disconnect_error
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .clone()
-                        .map(FrameDecodeError::Transport)
-                        .unwrap_or(FrameDecodeError::ReadAfterCancel);
-                    futures_executor::block_on(dispatcher.lock()).fail_all_pending_requests(err);
-                }
+                run_teardown(
+                    &is_connected,
+                    &disconnect_error,
+                    &state_change_handler,
+                    &dispatcher,
+                    &emit_tx,
+                    &monitor_signal,
+                    graceful_eof,
+                );
             })
             .expect("sync reader thread spawn failed");
     }
@@ -207,6 +445,26 @@ impl RpcSyncClient {
     pub fn get_endpoint(&self) -> Arc<RpcServiceEndpoint<()>> {
         self.endpoint.clone()
     }
+
+    /// The shared application-progress probe, when configured. Stamp it
+    /// once per application loop iteration via [`ProgressProbe::mark`].
+    pub fn progress(&self) -> Option<ProgressProbe> {
+        self.keepalive_config
+            .as_ref()
+            .and_then(|config| config.progress.clone())
+    }
+
+    /// Records application progress now (see [`progress`](Self::progress)).
+    pub fn mark_progress(&self) {
+        if let Some(probe) = self.progress() {
+            probe.mark();
+        }
+    }
+
+    /// The keepalive configuration this client was constructed with.
+    pub fn keepalive_config(&self) -> Option<&KeepaliveConfig> {
+        self.keepalive_config.as_ref()
+    }
 }
 
 #[async_trait::async_trait]
@@ -222,14 +480,14 @@ impl RpcServiceCallerInterface for RpcSyncClient {
     #[instrument(skip(self))]
     fn get_emit_fn(&self) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
         Arc::new({
-            let tx = self.emit_tx.clone();
+            let queue = self.emit_tx.clone();
             let is_connected = Arc::clone(&self.is_connected);
             move |chunk: Vec<u8>| {
                 if !is_connected.load(Ordering::Relaxed) {
                     tracing::warn!("RpcSyncClient is disconnected, dropping outgoing RPC data.");
                     return;
                 }
-                let _ = tx.send(chunk);
+                queue.push_data(chunk);
             }
         })
     }

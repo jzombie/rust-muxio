@@ -10,3 +10,5 @@ mod transport_state;
 pub use transport_state::*;
 
 pub mod write_channel;
+
+pub mod sync_transport;

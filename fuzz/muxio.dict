@@ -1,0 +1,11 @@
+# Wire constants for the raw-byte fuzz targets (frame_codec,
+# keepalive_frame_filter, protocol_pipeline). Checked-in seeds already
+# cover these values, but a libFuzzer dictionary keeps cold-start
+# corpora (evicted cache, fresh checkout) from having to discover
+# 32-bit constants by mutation alone. Pass with `-dict=fuzz/muxio.dict`.
+keepalive_stream_id="\xff\xff\xff\xff"
+zero_u32="\x00\x00\x00\x00"
+one_u32="\x01\x00\x00\x00"
+four_u32="\x04\x00\x00\x00"
+thirteen_u32="\x0d\x00\x00\x00"
+metadata_len_15="\x0f\x00"

@@ -6,7 +6,7 @@
 // TODO: Validate docs
 // #![warn(missing_docs)]
 
-pub use muxio_core::{constants, frame, rpc, utils};
+pub use muxio_core::{constants, frame, keepalive, rpc, utils};
 
 #[cfg(feature = "rpc-service")]
 pub use muxio_rpc_service as rpc_service;

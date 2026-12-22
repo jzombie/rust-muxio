@@ -85,7 +85,16 @@ impl FrameMuxStreamDecoder {
                 }
             };
 
-            let total = FRAME_HEADER_SIZE + len;
+            // Checked: a wire length near `u32::MAX` wraps `usize` on
+            // 32-bit targets; that is corruption, never a short frame.
+            let total = match FRAME_HEADER_SIZE.checked_add(len) {
+                Some(total) => total,
+                None => {
+                    queue.push_back(Err(FrameDecodeError::CorruptFrame));
+                    self.buffer.clear();
+                    break;
+                }
+            };
 
             if self.buffer.len() < total {
                 break;

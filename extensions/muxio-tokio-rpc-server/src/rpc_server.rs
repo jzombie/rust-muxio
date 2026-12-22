@@ -18,6 +18,9 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use muxio_core::frame::FrameDecodeError;
+use muxio_core::keepalive::{
+    KeepaliveFrame, KeepaliveFrameFilter, KeepaliveState, KeepaliveTick, encode_keepalive_pong,
+};
 use muxio_core::rpc::RpcDispatcher;
 use muxio_core::utils::IdSpace;
 use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
@@ -29,16 +32,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::{
     net::{TcpListener, ToSocketAddrs},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
     time::timeout,
 };
 
-/// The interval at which the server sends Ping messages to the client.
-const HEARTBEAT_INTERVAL: u64 = 5;
-
-/// The maximum time to wait for a message from the client (including Pong)
-/// before considering the connection timed out.
-const CLIENT_TIMEOUT: u64 = 15;
+pub use muxio_core::keepalive::{KeepaliveConfig, ProgressProbe};
 
 /// Represents events that occur on the `RpcServer`.
 pub enum RpcServerEvent {
@@ -47,12 +45,42 @@ pub enum RpcServerEvent {
 }
 
 pub struct ConnectionContext {
-    pub sender: WsSenderContext,
+    pub(crate) sender: WsSenderContext,
     pub addr: SocketAddr,
     pub mpsc_tx: mpsc::UnboundedSender<Message>,
     pub is_connected: Arc<AtomicBool>,
     // Each connection gets its own dispatcher for making server-to-client calls.
     pub dispatcher: Arc<Mutex<RpcDispatcher<'static>>>,
+    /// Per-connection keepalive bookkeeping (`last_seen`, outstanding
+    /// ping), shared by the reader task and the supervisor watchdog.
+    pub(crate) keepalive_state: Arc<KeepaliveState>,
+    /// This connection's keepalive configuration (`None` only when the
+    /// application explicitly opted out).
+    pub(crate) keepalive_config: Option<KeepaliveConfig>,
+    /// Server-initiated close signal (see [`ConnectionContextHandle::close`]).
+    pub(crate) close_tx: watch::Sender<bool>,
+}
+
+impl ConnectionContext {
+    /// The shared application-progress probe for this connection, when
+    /// the server's keepalive configuration carries one.
+    pub fn progress(&self) -> Option<ProgressProbe> {
+        self.keepalive_config
+            .as_ref()
+            .and_then(|config| config.progress.clone())
+    }
+
+    /// Records application progress now (see [`progress`](Self::progress)).
+    pub fn mark_progress(&self) {
+        if let Some(probe) = self.progress() {
+            probe.mark();
+        }
+    }
+
+    /// Requests server-initiated teardown of this connection.
+    pub fn close(&self) {
+        let _ = self.close_tx.send(true);
+    }
 }
 
 /// A wrapper around `Arc<ConnectionContext>` to satisfy Rust's orphan rule.
@@ -60,17 +88,44 @@ pub struct ConnectionContext {
 #[derive(Clone)]
 pub struct ConnectionContextHandle(pub Arc<ConnectionContext>);
 
+impl ConnectionContextHandle {
+    /// Server-initiated close: queues a WebSocket `Close`, tears the
+    /// connection down through the usual disconnect path (pending
+    /// requests fail, exactly one `ClientDisconnected` fires).
+    /// Idempotent.
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    /// The shared application-progress probe for this connection, when
+    /// configured (see [`ConnectionContext::progress`]).
+    pub fn progress(&self) -> Option<ProgressProbe> {
+        self.0.progress()
+    }
+}
+
 /// A type alias for the WebSocket sender part, wrapped for shared access.
-type WsSenderContext = Arc<Mutex<SplitSink<WebSocket, Message>>>;
+/// The `Option` lets supervisor teardown drop the sink (closing the
+/// underlying TCP) even while an application still holds the connection
+/// context handle.
+type WsSenderContext = Arc<Mutex<Option<SplitSink<WebSocket, Message>>>>;
 
 /// An RPC server that listens for WebSocket connections and handles RPC calls.
 pub struct RpcServer {
     endpoint: Arc<RpcServiceEndpoint<Arc<ConnectionContext>>>,
     event_tx: Option<mpsc::UnboundedSender<RpcServerEvent>>,
+    keepalive_config: Option<KeepaliveConfig>,
 }
 
 impl RpcServer {
-    /// Creates a new `RpcServer`.
+    /// Creates a new `RpcServer` with frame-level keepalive **enabled**
+    /// by default (`KeepaliveConfig::default()`: 5s ping / 15s idle).
+    /// Liveness is unified under frame keepalive: there is no separate
+    /// protocol-level WebSocket heartbeat, so detection works at any
+    /// configured cadence and a wedged handler or stale progress probe
+    /// on either side is observed. Opt out with
+    /// [`without_keepalive`](Self::without_keepalive) or
+    /// `with_keepalive_config(None)`.
     ///
     /// The optional `event_tx` channel sender can be used to receive
     /// notifications about server events, such as client connections
@@ -79,7 +134,34 @@ impl RpcServer {
         RpcServer {
             endpoint: Arc::new(RpcServiceEndpoint::new()),
             event_tx,
+            keepalive_config: Some(KeepaliveConfig::default()),
         }
+    }
+
+    /// Builder-style opt-out: disables keepalive for accepted
+    /// connections entirely — silent peers then stay connected until
+    /// the transport itself closes. Equivalent to
+    /// `with_keepalive_config(None)`.
+    pub fn without_keepalive(mut self) -> Self {
+        self.keepalive_config = None;
+        self
+    }
+
+    /// Builder-style frame keepalive configuration applied to every
+    /// accepted connection. Call before serving.
+    pub fn with_keepalive_config(mut self, config: Option<KeepaliveConfig>) -> Self {
+        self.keepalive_config = config;
+        self
+    }
+
+    /// Sets the frame keepalive configuration for accepted connections.
+    pub fn set_keepalive_config(&mut self, config: Option<KeepaliveConfig>) {
+        self.keepalive_config = config;
+    }
+
+    /// The frame keepalive configuration applied to accepted connections.
+    pub fn keepalive_config(&self) -> Option<&KeepaliveConfig> {
+        self.keepalive_config.as_ref()
     }
 
     /// Returns an `Arc` clone of the underlying RPC service endpoint.
@@ -154,17 +236,24 @@ impl RpcServer {
     async fn handle_socket(self: Arc<Self>, socket: WebSocket, addr: SocketAddr) {
         let (sender_ws, receiver_ws) = socket.split();
 
-        let sender_arc = Arc::new(Mutex::new(sender_ws));
-        let (tx_mpsc, _sender_handle) =
-            muxio_rpc_service_caller::write_channel::spawn_write_loop({
+        let sender_arc = Arc::new(Mutex::new(Some(sender_ws)));
+        let (tx_mpsc, control_tx, sender_handle) =
+            muxio_rpc_service_caller::write_channel::spawn_priority_write_loop({
                 let s = sender_arc.clone();
                 move |msg: Message| {
                     let s = s.clone();
-                    async move { s.lock().await.send(msg).await.map_err(|_| ()) }
+                    async move {
+                        let mut guard = s.lock().await;
+                        match guard.as_mut() {
+                            Some(sink) => sink.send(msg).await.map_err(|_| ()),
+                            None => Err(()),
+                        }
+                    }
                 }
             });
 
         let is_connected_atomic = Arc::new(AtomicBool::new(true));
+        let (close_tx, _close_rx) = watch::channel(false);
 
         let context = Arc::new(ConnectionContext {
             sender: sender_arc,
@@ -174,6 +263,9 @@ impl RpcServer {
             dispatcher: Arc::new(Mutex::new(RpcDispatcher::new_with_id_space(
                 IdSpace::Server,
             ))),
+            keepalive_state: Arc::new(KeepaliveState::new()),
+            keepalive_config: self.keepalive_config.clone(),
+            close_tx,
         });
 
         if let Some(tx_event) = &self.event_tx {
@@ -182,119 +274,286 @@ impl RpcServer {
             )));
         }
 
-        let event_tx_clone = self.event_tx.clone();
-        tokio::spawn(Self::receiver_task(
+        let reader_handle = tokio::spawn(Self::reader_task(
             self.endpoint.clone(),
-            context,
+            context.clone(),
             receiver_ws,
+            tx_mpsc.clone(),
+            control_tx.clone(),
+            addr,
+        ));
+        let event_tx_clone = self.event_tx.clone();
+        tokio::spawn(Self::supervise_connection(
+            context,
+            sender_handle,
+            reader_handle,
             tx_mpsc,
+            control_tx,
             addr,
             event_tx_clone,
             is_connected_atomic,
         ));
     }
 
-    async fn receiver_task(
+    /// Reader task: frame-level keepalive filtering. Pure-ping chunks
+    /// never reach the endpoint; handlers run outside the dispatcher
+    /// lock (three-stage decode / run / send, as in the IPC server) so
+    /// the supervisor watchdog can fail pending requests even while a
+    /// handler is wedged — aborting this task drops the wedged handler
+    /// future. Protocol-level WebSocket Ping/Pong frames are NOT
+    /// liveness signals: they never touch keepalive state, so they
+    /// cannot mask a wedged peer or a stale progress probe at any
+    /// configured cadence.
+    async fn reader_task(
         endpoint: Arc<RpcServiceEndpoint<Arc<ConnectionContext>>>,
-        context: Arc<ConnectionContext>, // The Arc<ConnectionContext> for this client
+        context: Arc<ConnectionContext>,
         mut receiver: SplitStream<WebSocket>,
         tx: mpsc::UnboundedSender<Message>,
+        control_tx: mpsc::UnboundedSender<Message>,
+        addr: SocketAddr,
+    ) {
+        let mut keepalive_filter = KeepaliveFrameFilter::new();
+
+        loop {
+            match receiver.next().await {
+                None | Some(Err(_)) => {
+                    tracing::info!("Client {} disconnected.", addr);
+                    break;
+                }
+                Some(Ok(msg)) => match msg {
+                    Message::Binary(bytes) => {
+                        context.keepalive_state.touch();
+                        let (data_bytes, control_frames) = match keepalive_filter.feed(&bytes) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                tracing::warn!(
+                                    "Client {} framing error ({error:?}); closing connection.",
+                                    addr
+                                );
+                                break;
+                            }
+                        };
+                        for control in control_frames {
+                            match control {
+                                KeepaliveFrame::Ping { seq_id, payload } => {
+                                    let should_answer = context
+                                        .keepalive_config
+                                        .as_ref()
+                                        .map(|c| c.should_answer_ping())
+                                        .unwrap_or(true);
+                                    if should_answer {
+                                        let _ = control_tx.send(Message::Binary(
+                                            encode_keepalive_pong(seq_id, &payload).into(),
+                                        ));
+                                    }
+                                }
+                                KeepaliveFrame::Pong { payload } => {
+                                    context.keepalive_state.on_pong(&payload);
+                                }
+                            }
+                        }
+                        if data_bytes.is_empty() {
+                            continue;
+                        }
+                        let bytes = Bytes::from(data_bytes);
+                        let tx_clone = tx.clone();
+                        let on_emit = move |chunk: &[u8]| {
+                            let _ = tx_clone.send(Message::Binary(Bytes::copy_from_slice(chunk)));
+                        };
+                        let requests = {
+                            let mut dispatcher = context.dispatcher.lock().await;
+                            match endpoint
+                                .decode_bytes(
+                                    &mut dispatcher,
+                                    context.clone(),
+                                    &bytes,
+                                    on_emit.clone(),
+                                )
+                                .await
+                            {
+                                Ok(requests) => requests,
+                                Err(err) => {
+                                    tracing::error!(
+                                        "Server reader_task: Error processing bytes from {}. Handler returned: {:?}",
+                                        addr,
+                                        err
+                                    );
+                                    continue;
+                                }
+                            }
+                        };
+                        let responses = endpoint.run_handlers(context.clone(), requests).await;
+                        if !responses.is_empty() {
+                            let mut dispatcher = context.dispatcher.lock().await;
+                            let _ = endpoint.send_responses(&mut dispatcher, responses, on_emit);
+                        }
+                    }
+                    Message::Pong(_) => {
+                        tracing::trace!("Received protocol pong from {}", addr);
+                    }
+                    Message::Ping(_) => {
+                        // Protocol pings get no liveness credit (the
+                        // WebSocket layer still auto-queues a pong).
+                        tracing::trace!("Received protocol ping from {}", addr);
+                    }
+                    Message::Close(_) => {
+                        tracing::info!("Client {} initiated close.", addr);
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    /// Supervisor task: owns the frame keepalive watchdog and the
+    /// server-initiated close signal alongside reader/writer completion.
+    /// Any exit runs the single teardown path below (status flip, fail
+    /// pending, `ClientDisconnected` exactly once).
+    ///
+    /// Teardown never waits on the writer: the writer may be wedged in
+    /// `sink.send().await` holding the sender lock against a peer that
+    /// stopped draining its socket (backpressure). Locking the sender
+    /// before aborting would deadlock every observable disconnect
+    /// effect. Instead, tasks are aborted (bounded await) first; only
+    /// an explicit server-initiated close attempts a graceful sink
+    /// close, and always under a short timeout.
+    #[allow(clippy::too_many_arguments)]
+    async fn supervise_connection(
+        context: Arc<ConnectionContext>,
+        mut sender_handle: tokio::task::JoinHandle<()>,
+        mut reader_handle: tokio::task::JoinHandle<()>,
+        _tx: mpsc::UnboundedSender<Message>,
+        control_tx: mpsc::UnboundedSender<Message>,
         addr: SocketAddr,
         event_tx: Option<mpsc::UnboundedSender<RpcServerEvent>>,
-        is_connected_atomic: Arc<AtomicBool>, // This is the AtomicBool for connection status
+        is_connected_atomic: Arc<AtomicBool>,
     ) {
-        let heartbeat_interval = Duration::from_secs(HEARTBEAT_INTERVAL);
-        let client_timeout = Duration::from_secs(CLIENT_TIMEOUT);
+        #[derive(PartialEq)]
+        enum ExitReason {
+            ExplicitClose,
+            Other,
+        }
+        let mut exit_reason = ExitReason::Other;
+        // Set when the select arm below already polled the handle to
+        // completion — re-awaiting a completed JoinHandle panics.
+        let mut sender_done = false;
+        let mut reader_done = false;
+        let mut close_rx = context.close_tx.subscribe();
+        // Deadline-driven watchdog: the sleep is reset to the state
+        // machine's exact next deadline after every tick, so pings
+        // fire on schedule for any ping/idle pairing.
+        let mut tick_sleep = context.keepalive_config.as_ref().map(|config| {
+            Box::pin(tokio::time::sleep(
+                context.keepalive_state.next_deadline(config),
+            ))
+        });
 
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(heartbeat_interval) => {
-                    if tx.send(Message::Ping(vec![].into())).is_err() {
-                        tracing::error!("Client {} disconnected (failed to send ping).", addr);
-                        break; // Break loop on send error
+                res = &mut sender_handle => {
+                    sender_done = true;
+                    if let Err(e) = res
+                        && e.is_panic()
+                    {
+                        tracing::error!("Server supervisor: sender task panicked for {}: {e:?}", addr);
+                    }
+                    break;
+                }
+                res = &mut reader_handle => {
+                    reader_done = true;
+                    if let Err(e) = res
+                        && e.is_panic()
+                    {
+                        tracing::error!("Server supervisor: reader task panicked for {}: {e:?}", addr);
+                    }
+                    break;
+                }
+                changed = close_rx.changed() => {
+                    if changed.is_ok() && *close_rx.borrow() {
+                        tracing::info!("Server supervisor: closing {} (server-initiated close)", addr);
+                        // No Close frame is queued here: teardown below
+                        // aborts the writer first, then (explicit close
+                        // only) closes the sink directly under a timeout.
+                        // Sending to `control_tx` and racing the writer
+                        // for the sink lock stalled `close()` against a
+                        // backpressured socket.
+                        exit_reason = ExitReason::ExplicitClose;
+                        break;
+                    }
+                    if changed.is_err() {
+                        break;
                     }
                 }
-                result = timeout(client_timeout, receiver.next()) => {
-                    match result {
-                        Err(_) => {
-                            tracing::warn!("Client {} timed out. Closing connection.", addr);
-                            break; // Break loop on timeout
-                        },
-                        Ok(Some(Ok(msg))) => {
-                            match msg {
-                                Message::Binary(bytes) => {
-                                    tracing::trace!("Before dispatcher lock");
-                                    let mut dispatcher = context.dispatcher.lock().await;
-                                    tracing::trace!("After dispatcher lock");
-                                    let tx_clone = tx.clone();
-                                    let on_emit = move |chunk: &[u8]| {
-                                        let _ = tx_clone.send(Message::Binary(Bytes::copy_from_slice(chunk)));
-                                        tracing::trace!(
-                                            "Server receiver_task: Emitted response chunk of {} bytes to client {}.",
-                                            chunk.len(),
-                                            addr
-                                        );
-                                    };
-
-                                    tracing::debug!(
-                                        "Server receiver_task: Processing incoming binary message ({} bytes) from client {}.",
-                                        bytes.len(),
-                                        addr
-                                    );
-                                    if let Err(err) = endpoint.read_bytes(&mut dispatcher, context.clone(), &bytes, on_emit).await {
-                                        tracing::error!(
-                                            "Server receiver_task: Error processing bytes from {}. Handler returned: {:?}",
-                                            addr,
-                                            err
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            "Server receiver_task: Successfully processed incoming binary message from client {}.",
-                                            addr
-                                        );
-                                    }
-                                }
-                                Message::Pong(_) => {
-                                    tracing::trace!("Received pong from {}", addr);
-                                }
-                                Message::Close(_) => {
-                                    tracing::info!("Client {} initiated close.", addr);
-                                    break; // Break loop on client close message
-                                }
-                                _ => {}
+                _ = async {
+                    match tick_sleep.as_mut() {
+                        Some(sleep) => sleep.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some(config) = &context.keepalive_config {
+                        match context.keepalive_state.tick(config) {
+                            KeepaliveTick::TimedOut { idle_for } => {
+                                tracing::warn!(
+                                    "Client {} keepalive idle timeout after {:?} of silence. Closing connection.",
+                                    addr,
+                                    idle_for
+                                );
+                                break;
                             }
+                            KeepaliveTick::SendPing(bytes) => {
+                                let _ = control_tx.send(Message::Binary(bytes.into()));
+                            }
+                            KeepaliveTick::Idle => {}
                         }
-                        Ok(None) | Ok(Some(Err(_))) => {
-                            tracing::info!("Client {} disconnected.", addr);
-                            break; // Break loop on stream end or receive error
-                        }
+                        tick_sleep = Some(Box::pin(tokio::time::sleep(
+                            context.keepalive_state.next_deadline(config),
+                        )));
                     }
                 }
             }
         }
-        // Execution reaches here when the connection is considered disconnected.
 
-        // 1. Update the AtomicBool status.
+        // Flip disconnected IMMEDIATELY on supervisor exit: new outbound
+        // calls must stop at once, not after up to ~750ms of
+        // abort/sink-close timeouts below.
         is_connected_atomic.store(false, Ordering::SeqCst);
         tracing::debug!("Client {} connection status set to Disconnected.", addr);
 
-        // 2. Fail all pending requests on this connection's dispatcher.
-        //    Acquire the dispatcher lock here and fail them immediately.
-        //    Use `lock().await` because this is an `async fn`.
-        //    This ensures they are failed *before* this task fully unwinds.
-        tracing::debug!(
-            "Attempting to acquire dispatcher lock for {} to fail pending requests.",
-            addr
-        );
-        let mut dispatcher_guard = context.dispatcher.lock().await; // <--- CHANGE: AWAIT HERE
-        tracing::debug!(
-            "Acquired dispatcher lock for {} to fail pending requests.",
-            addr
-        );
+        // Abort BEFORE touching the sender lock or dispatcher:
+        // aborting cancels a writer wedged in `sink.send().await`
+        // (releasing the sender lock) and a reader wedged in a handler.
+        if !sender_done {
+            sender_handle.abort();
+            let _ = timeout(Duration::from_millis(250), sender_handle).await;
+        }
+        if !reader_done {
+            reader_handle.abort();
+            let _ = timeout(Duration::from_millis(250), reader_handle).await;
+        }
+        // The sender lock is now uncontended (any wedged writer was
+        // aborted above). Explicit close gets a graceful sink close —
+        // bounded — then the sink is dropped either way, so the socket
+        // closes promptly even while an application-held context keeps
+        // `sender_arc` alive.
+        if let Ok(mut sender) = timeout(Duration::from_millis(250), context.sender.lock()).await
+            && let Some(mut sink) = sender.take()
+        {
+            if exit_reason == ExitReason::ExplicitClose {
+                let _ = timeout(Duration::from_millis(250), sink.close()).await;
+            }
+            drop(sink);
+        }
+
+        // The reader is aborted and awaited, so no handler can hold the
+        // dispatcher any more: acquire it unconditionally. Skipping
+        // `fail_all_pending_requests` on a lock timeout would leave
+        // pending server-to-client RPC futures hung forever.
+        let mut dispatcher_guard = context.dispatcher.lock().await;
         dispatcher_guard.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
         tracing::debug!("Dispatcher for {} failed all pending requests.", addr);
+        drop(dispatcher_guard);
 
-        // 3. Send the disconnect event.
         if let Some(tx_event) = event_tx {
             let _ = tx_event.send(RpcServerEvent::ClientDisconnected(addr));
         }

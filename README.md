@@ -75,6 +75,8 @@ On top of this multiplexing layer, Muxio offers a minimal, unopinionated RPC fra
 
 Muxio is designed to be compiled into Rust first. Interop with other languages happens through FFI (PyO3 for Python, `#[wasm_bindgen]` for JavaScript, C ABI for other languages) — you embed the Rust core rather than reimplementing the protocol from a spec. This is the same model as `libnghttp2` or `libssl`: the library is consumed as a compiled dependency, not implemented independently.
 
+**Version compatibility:** Both ends of a connection are expected to run the same version of Muxio. Compatibility between different versions is not guaranteed and is not tested. This may change in the future. While Muxio is alpha, the only specification is this codebase; upgrade both ends together.
+
 ## How Muxio Compares
 
 **Minimal framing overhead:** 17 bytes per frame (stream ID, sequence ID, frame kind, timestamp) vs HTTP/2's 9 bytes or gRPC's ~50+ bytes per protobuf message. For high-frequency small messages — keystrokes, mouse events, terminal output chunks — this overhead difference is significant.
@@ -401,7 +403,7 @@ The asymmetry is inherent to the request-reply model: one side initiates (client
 
 Streaming RPC calls detect remote disconnection through three layers:
 
-1. **Transport heartbeats**: The transport sends periodic pings (default 5s interval on the WebSocket server) and closes the connection if no response arrives within the timeout (15s).
+1. **Transport heartbeats**: pings every 5s, disconnect after 15s of silence. On by default for every transport; opt out with `without_keepalive()` (servers) or a `None` config (clients). A silent peer is disconnected exactly like an EOF, so `ClientDisconnected` fires even when the peer never closes its socket. Optional `ProgressProbe` also catches a wedged application loop; `close()` on a server handle ends one connection.
 
 2. **`fail_all_pending_requests()`**: When any transport detects a disconnect, it calls this method on the dispatcher, which fails all pending response handlers. Any    `receiver.next().await` in application code will return `None` or `Err(...)`.
 
