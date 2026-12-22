@@ -53,6 +53,32 @@ pub struct RpcIpcConnectionContext {
 }
 
 impl RpcIpcConnectionContext {
+    /// Creates a connection context with fresh keepalive state and an
+    /// unsignalled close channel.
+    ///
+    /// The keepalive and close fields are crate-private, so downstream
+    /// code (applications and their tests) cannot use struct literal
+    /// syntax outside this crate; use this constructor to fabricate a
+    /// context, for example to drive an application registry without a
+    /// live socket.
+    pub fn new(
+        write_tx: mpsc::UnboundedSender<Vec<u8>>,
+        conn_id: usize,
+        is_connected: Arc<AtomicBool>,
+        dispatcher: Arc<Mutex<RpcDispatcher<'static>>>,
+        keepalive_config: Option<KeepaliveConfig>,
+    ) -> Self {
+        Self {
+            write_tx,
+            conn_id,
+            is_connected,
+            dispatcher,
+            keepalive_state: Arc::new(KeepaliveState::new()),
+            keepalive_config,
+            close_tx: watch::channel(false).0,
+        }
+    }
+
     /// The shared application-progress probe for this connection, when
     /// the server's keepalive configuration carries one. Stamp it once
     /// per application loop iteration via [`ProgressProbe::mark`].
