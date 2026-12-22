@@ -136,8 +136,13 @@ jobs:
                     cp "$seed" "fuzz/corpus/${{ matrix.target }}/"
                   done
 
+            # Explicit host target: cargo-fuzz defaults to
+            # `x86_64-unknown-linux-musl` on Linux, where ASan rejects
+            # the statically linked libc (and the musl std is not
+            # installed). The gnu host triple builds out of the box.
             - name: Fuzz ${{ matrix.target }}
-              run: cargo +nightly fuzz run ${{ matrix.target }} -- -dict=fuzz/muxio.dict -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10
+              run: |
+                  cargo +nightly fuzz run --target "$(rustc +nightly -vV | sed -n 's/^host: //p')" ${{ matrix.target }} -- -dict=fuzz/muxio.dict -max_total_time="$FUZZ_SECONDS" -rss_limit_mb=2048 -timeout=10
 
             # Minimize before saving so redundant corpus units do not
             # accumulate across runs and consume startup budget

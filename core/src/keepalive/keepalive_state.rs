@@ -327,8 +327,15 @@ mod tests {
     use super::*;
     use crate::frame::FrameCodec;
 
+    // Durations are deliberately generous (100ms / 1s): these tests
+    // drive the state machine with real wall-clock sleeps, and on a
+    // loaded CI runner a `sleep` can overshoot its target by tens of
+    // milliseconds. Tight millisecond-scale configs made a routine
+    // scheduler delay look like an idle timeout (observed on the
+    // macOS CI runner, where `sleep(6ms)` regularly landed past a
+    // 30ms idle window).
     fn test_config() -> KeepaliveConfig {
-        KeepaliveConfig::new(Duration::from_millis(5), Duration::from_millis(30))
+        KeepaliveConfig::new(Duration::from_millis(100), Duration::from_secs(1))
     }
 
     fn ping_token(bytes: &[u8]) -> u32 {
@@ -345,7 +352,7 @@ mod tests {
 
     /// Waits past `ping_interval` of silence so the next tick may ping.
     fn wait_ping_due() {
-        std::thread::sleep(Duration::from_millis(6));
+        std::thread::sleep(Duration::from_millis(110));
     }
 
     #[test]
@@ -385,7 +392,7 @@ mod tests {
     fn busy_connection_emits_no_pings() {
         let state = KeepaliveState::new();
         let config = test_config();
-        let deadline = std::time::Instant::now() + Duration::from_millis(60);
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
         while std::time::Instant::now() < deadline {
             state.touch();
             assert_eq!(
@@ -445,7 +452,7 @@ mod tests {
         // Data keeps arriving (touch) but the new ping is never
         // answered: past `idle_timeout` of outstanding, tick times out
         // despite the fresh `last_seen`.
-        let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
         let mut timed_out = None;
         while std::time::Instant::now() < deadline {
             state.touch();
@@ -473,7 +480,7 @@ mod tests {
         let config = test_config();
         wait_ping_due();
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(1100));
         assert!(matches!(
             state.tick(&config),
             KeepaliveTick::TimedOut { .. }
@@ -484,7 +491,7 @@ mod tests {
     fn tick_times_out_after_silence_and_touch_recovers() {
         let state = KeepaliveState::new();
         let config = test_config();
-        std::thread::sleep(Duration::from_millis(45));
+        std::thread::sleep(Duration::from_millis(1100));
         match state.tick(&config) {
             KeepaliveTick::TimedOut { idle_for } => {
                 assert!(idle_for > config.idle_timeout);
@@ -501,10 +508,10 @@ mod tests {
     fn stale_probe_suppresses_outbound_pings_but_not_timeout() {
         use super::super::ProgressProbe;
         let probe = ProgressProbe::new();
-        let config = KeepaliveConfig::new(Duration::from_millis(1), Duration::from_millis(5))
+        let config = KeepaliveConfig::new(Duration::from_millis(20), Duration::from_millis(100))
             .with_progress(probe.clone());
         let state = KeepaliveState::new();
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(200));
         // Probe is stale AND the peer is silent: timeout wins.
         assert!(matches!(
             state.tick(&config),
@@ -517,7 +524,7 @@ mod tests {
         // Marking the probe releases the next ping once the peer has
         // been silent for at least `ping_interval` again.
         probe.mark();
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(40));
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
     }
 
@@ -545,13 +552,13 @@ mod tests {
         // Prompt-deadline is the re-probe cadence, not the timeout.
         let deadline = state.next_deadline(&config);
         assert!(
-            deadline <= Duration::from_millis(6),
+            deadline <= config.ping_interval,
             "re-probe deadline after a ping: {deadline:?}"
         );
         // Data keeps arriving (touch) but the ping stays unanswered:
         // past `idle_timeout` since the ping, the outstanding
         // candidate (with its 1ms epsilon) is the earliest deadline.
-        std::thread::sleep(Duration::from_millis(32));
+        std::thread::sleep(Duration::from_millis(1100));
         state.touch();
         let deadline = state.next_deadline(&config);
         assert!(
@@ -564,10 +571,10 @@ mod tests {
     fn stale_probe_deadline_wakes_within_tick_duration_for_recovery() {
         use super::super::ProgressProbe;
         let probe = ProgressProbe::new();
-        let config = KeepaliveConfig::new(Duration::from_millis(10), Duration::from_millis(30))
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_millis(300))
             .with_progress(probe.clone());
         // Let the probe go stale before sampling the deadline.
-        std::thread::sleep(Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(350));
         let state = KeepaliveState::new();
         assert!(config.progress_is_stale());
         let deadline = state.next_deadline(&config);
@@ -581,7 +588,7 @@ mod tests {
         // Recovery: marking the probe makes the very next due tick
         // ping again instead of the driver sleeping to the timeout.
         probe.mark();
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(120));
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
     }
 
