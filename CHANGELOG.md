@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/) and this project adheres to
  (or is loosely based on) Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- **Transport keepalive (#141):** all transports now detect silent peers and disconnect them.
+- **Server-initiated close:** server handles can now close a single connection.
+
 ## [0.17.5-alpha] - 2026-11-30
 
 ### Changed

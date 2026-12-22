@@ -76,8 +76,14 @@ impl FrameCodec {
                 .map_err(|_| FrameDecodeError::CorruptFrame)?,
         ) as usize;
 
-        // Ensure the buffer contains enough data for the frame (header + payload)
-        if buf.len() < FRAME_HEADER_SIZE + len {
+        // Ensure the buffer contains enough data for the frame (header + payload).
+        // Checked: an untrusted length near `u32::MAX` wraps `usize` on
+        // 32-bit targets, which must read as corruption, not as a
+        // conveniently short frame.
+        let total = FRAME_HEADER_SIZE
+            .checked_add(len)
+            .ok_or(FrameDecodeError::CorruptFrame)?;
+        if buf.len() < total {
             return Err(FrameDecodeError::IncompleteHeader); // Frame size mismatch
         }
 
@@ -98,7 +104,7 @@ impl FrameCodec {
         // Discard payload if canceled frame
         let payload = match kind {
             FrameKind::Cancel => vec![],
-            _ => buf[FRAME_HEADER_SIZE..FRAME_HEADER_SIZE + len].to_vec(),
+            _ => buf[FRAME_HEADER_SIZE..total].to_vec(),
         };
 
         let frame = Frame {

@@ -7,4 +7,5 @@
 
 mod rpc_sync_client;
 
+pub use muxio_core::keepalive::{KeepaliveConfig, ProgressProbe};
 pub use rpc_sync_client::RpcSyncClient;

@@ -24,10 +24,50 @@ pub async fn setup_wasm_server() -> (Arc<RpcServer>, String) {
 pub async fn setup_wasm_client_bridge(
     server_url: &str,
 ) -> (Arc<RpcWasmClient>, JoinHandle<()>, JoinHandle<()>) {
+    setup_wasm_client_bridge_with_keepalive(
+        server_url,
+        Some(muxio_core::keepalive::KeepaliveConfig::default()),
+    )
+    .await
+}
+
+/// Like [`setup_wasm_client_bridge`] with a keepalive configuration. The
+/// bridge spawns the periodic `keepalive_tick` driver the JS glue would
+/// provide in a browser (a `setInterval`), so frame keepalive runs end
+/// to end exactly as on the tokio transports.
+pub async fn setup_wasm_client_bridge_with_keepalive(
+    server_url: &str,
+    keepalive_config: Option<muxio_core::keepalive::KeepaliveConfig>,
+) -> (Arc<RpcWasmClient>, JoinHandle<()>, JoinHandle<()>) {
     let (to_bridge_tx, mut to_bridge_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let client = Arc::new(RpcWasmClient::new(move |bytes| {
-        let _ = to_bridge_tx.send(bytes);
-    }));
+    let client = Arc::new(RpcWasmClient::new_with_keepalive_config(
+        move |bytes| {
+            let _ = to_bridge_tx.send(bytes);
+        },
+        keepalive_config.clone(),
+    ));
+
+    if let Some(config) = &keepalive_config {
+        let tick_client = client.clone();
+        let tick_duration = config.tick_duration();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick_duration);
+            // The tick task is spawned before `handle_connect` runs;
+            // only start honoring the disconnect exit once a connection
+            // has actually been observed, or the task races the connect
+            // handshake and exits before the watchdog ever starts.
+            let mut seen_connected = false;
+            loop {
+                interval.tick().await;
+                if tick_client.is_connected() {
+                    seen_connected = true;
+                    tick_client.keepalive_tick().await;
+                } else if seen_connected {
+                    break;
+                }
+            }
+        });
+    }
 
     let (ws_stream, _) = connect_async(server_url).await.unwrap();
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();

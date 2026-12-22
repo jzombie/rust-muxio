@@ -1,5 +1,10 @@
 use futures_util::StreamExt;
-use muxio_core::{frame::FrameDecodeError, rpc::RpcDispatcher};
+use muxio_core::frame::FrameDecodeError;
+use muxio_core::keepalive::{
+    KeepaliveConfig, KeepaliveFrame, KeepaliveFrameFilter, KeepaliveState, KeepaliveTick,
+    ProgressProbe, encode_keepalive_pong,
+};
+use muxio_core::rpc::RpcDispatcher;
 use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
 use muxio_rpc_service_endpoint::RpcServiceEndpoint;
 use std::{
@@ -9,7 +14,6 @@ use std::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use tokio::{
@@ -29,12 +33,18 @@ pub struct RpcClient {
     state_change_handler: RpcTransportStateChangeHandler,
     is_connected: Arc<AtomicBool>,
     task_handles: Vec<JoinHandle<()>>,
+    keepalive_config: Option<KeepaliveConfig>,
+    keepalive_state: Arc<KeepaliveState>,
 }
 
 impl fmt::Debug for RpcClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RpcClient")
             .field("is_connected", &self.is_connected.load(Ordering::Relaxed))
+            .field(
+                "keepalive_ping_outstanding",
+                &self.keepalive_state.ping_outstanding(),
+            )
             .finish()
     }
 }
@@ -107,8 +117,28 @@ impl RpcClient {
         tracing::debug!("Exited.");
     }
 
+    /// Connects with frame-level keepalive **enabled** by default
+    /// (`KeepaliveConfig::default()`: 5s ping / 15s idle). Liveness is
+    /// unified under frame keepalive: no protocol-level WebSocket
+    /// ping task runs, so protocol pings cannot mask a wedged handler
+    /// or a stale progress probe at any configured cadence. Opt out
+    /// with `new_with_keepalive_config(host, port, None)`; inbound
+    /// frame pings are answered either way.
     #[instrument]
     pub async fn new(host: &str, port: u16) -> Result<Arc<Self>, io::Error> {
+        Self::new_with_keepalive_config(host, port, Some(KeepaliveConfig::default())).await
+    }
+
+    /// Connects with an opt-in frame keepalive configuration (see
+    /// [`KeepaliveConfig`]): pings are sent/answered at frame level and
+    /// a silent peer disconnects this client through the usual shutdown
+    /// path once `idle_timeout` elapses without any inbound frame.
+    #[instrument(skip(keepalive_config))]
+    pub async fn new_with_keepalive_config(
+        host: &str,
+        port: u16,
+        keepalive_config: Option<KeepaliveConfig>,
+    ) -> Result<Arc<Self>, io::Error> {
         let websocket_url = match host.parse::<IpAddr>() {
             Ok(ip) => format!("ws://{}/ws", SocketAddr::new(ip, port)),
             Err(_) => format!("ws://{host}:{port}/ws"),
@@ -126,14 +156,16 @@ impl RpcClient {
 
         let (ws_sender, ws_receiver) = ws_stream.split();
         let ws_sender = std::sync::Arc::new(tokio::sync::Mutex::new(ws_sender));
-        let (app_tx, ws_sender_handle) =
-            muxio_rpc_service_caller::write_channel::spawn_write_loop(move |msg: WsMessage| {
-                let s = ws_sender.clone();
-                async move {
-                    use futures_util::SinkExt;
-                    s.lock().await.send(msg).await.map_err(|_| ())
-                }
-            });
+        let (app_tx, control_tx, ws_sender_handle) =
+            muxio_rpc_service_caller::write_channel::spawn_priority_write_loop(
+                move |msg: WsMessage| {
+                    let s = ws_sender.clone();
+                    async move {
+                        use futures_util::SinkExt;
+                        s.lock().await.send(msg).await.map_err(|_| ())
+                    }
+                },
+            );
 
         let client = Arc::new_cyclic(|weak_client: &Weak<RpcClient>| {
             let state_change_handler: RpcTransportStateChangeHandler =
@@ -141,40 +173,100 @@ impl RpcClient {
             let is_connected = Arc::new(AtomicBool::new(true));
             let dispatcher = Arc::new(TokioMutex::new(RpcDispatcher::new()));
             let endpoint = Arc::new(RpcServiceEndpoint::new());
+            let keepalive_state = Arc::new(KeepaliveState::new());
             let mut task_handles = Vec::new();
 
-            // Minimal heartbeat task to generate traffic
-            let heartbeat_tx = app_tx.clone();
-            let heartbeat_handle = tokio::spawn(async move {
-                tracing::debug!("Starting heartbeat task.");
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    interval.tick().await;
-                    if heartbeat_tx.send(WsMessage::Ping(vec![].into())).is_err() {
-                        tracing::debug!("Failed to send ping, channel likely closed. Exiting.");
-                        break;
-                    }
-                    tracing::debug!("Sent ping.");
-                }
-                tracing::debug!("Heartbeat task finished.");
-            });
-            task_handles.push(heartbeat_handle);
-
-            let read_tx = app_tx.clone();
-            let read_stream = ws_receiver.filter_map(move |msg_result| {
-                let tx = read_tx.clone();
-                async move {
-                    match msg_result {
-                        Ok(WsMessage::Binary(bytes)) => Some(bytes),
-                        Ok(WsMessage::Ping(data)) => {
-                            let _ = tx.send(WsMessage::Pong(data));
-                            None
+            // Frame-level keepalive filtering lives in this unfold: it is
+            // pulled item-by-item by the dispatch loop, so pongs are
+            // generated in-loop (a wedged handler stalls the next poll
+            // and therefore pong generation), never detached.
+            let read_tx = control_tx.clone();
+            let state_for_read = keepalive_state.clone();
+            let config_for_read = keepalive_config.clone();
+            let read_stream = futures_util::stream::unfold(
+                (
+                    ws_receiver,
+                    KeepaliveFrameFilter::new(),
+                    state_for_read,
+                    config_for_read,
+                    read_tx,
+                ),
+                move |(mut receiver, mut filter, state, config, tx)| async move {
+                    loop {
+                        let msg_result = receiver.next().await;
+                        match msg_result {
+                            Some(Ok(WsMessage::Binary(bytes))) => {
+                                state.touch();
+                                let (data, controls) = match filter.feed(&bytes) {
+                                    Ok(result) => result,
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            "RPC WebSocket client: framing error ({error:?}); disconnecting"
+                                        );
+                                        return None;
+                                    }
+                                };
+                                if !data.is_empty() {
+                                    state.note_data_frame();
+                                }
+                                for control in controls {
+                                    match control {
+                                        KeepaliveFrame::Ping { seq_id, payload } => {
+                                            let should_answer = config
+                                                .as_ref()
+                                                .map(|c| c.should_answer_ping())
+                                                .unwrap_or(true);
+                                            if should_answer {
+                                                let _ = tx.send(WsMessage::Binary(
+                                                    encode_keepalive_pong(seq_id, &payload).into(),
+                                                ));
+                                            }
+                                        }
+                                        KeepaliveFrame::Pong { payload } => {
+                                            state.on_pong(&payload);
+                                        }
+                                    }
+                                }
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                return Some((
+                                    bytes::Bytes::from(data),
+                                    (receiver, filter, state, config, tx),
+                                ));
+                            }
+                            Some(Ok(WsMessage::Ping(data))) => {
+                                // Protocol-level pings are NOT liveness
+                                // and must not touch keepalive state,
+                                // or a wedged dispatch loop / stale
+                                // progress probe on this client would
+                                // be masked from the server watchdog.
+                                // Answer only while the application is
+                                // demonstrably progressing.
+                                let should_answer = config
+                                    .as_ref()
+                                    .map(|c| c.should_answer_ping())
+                                    .unwrap_or(true);
+                                if should_answer {
+                                    let _ = tx.send(WsMessage::Pong(data));
+                                }
+                                continue;
+                            }
+                            Some(Ok(WsMessage::Pong(_))) => {
+                                continue;
+                            }
+                            // A Close frame is terminal: end the stream
+                            // (driving the usual shutdown path) instead of
+                            // polling again — tungstenite may otherwise
+                            // pend awaiting TCP EOF from a peer whose
+                            // sink half is still held by its handle.
+                            Some(Ok(WsMessage::Close(_))) => return None,
+                            Some(Ok(_)) => continue,
+                            Some(Err(_)) | None => return None,
                         }
-                        Ok(_) => None,
-                        Err(_) => None,
                     }
-                }
-            });
+                },
+            );
             let weak_for_read = weak_client.clone();
             let emit_tx = app_tx.clone();
             let recv_handle =
@@ -188,6 +280,43 @@ impl RpcClient {
             task_handles.push(recv_handle);
             task_handles.push(ws_sender_handle);
 
+            if let Some(config) = keepalive_config.clone() {
+                let control_for_watchdog = control_tx.clone();
+                let weak_for_watchdog = weak_client.clone();
+                let state_for_watchdog = keepalive_state.clone();
+                let watchdog_handle = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(config.tick_duration());
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let Some(client) = weak_for_watchdog.upgrade() else {
+                            break;
+                        };
+                        if !client.is_connected() {
+                            break;
+                        }
+                        match state_for_watchdog.tick(&config) {
+                            KeepaliveTick::TimedOut { idle_for } => {
+                                tracing::warn!(
+                                    "RPC WebSocket client: keepalive idle timeout after {:?} of silence",
+                                    idle_for
+                                );
+                                client.shutdown_async().await;
+                                for handle in &client.task_handles {
+                                    handle.abort();
+                                }
+                                break;
+                            }
+                            KeepaliveTick::SendPing(bytes) => {
+                                let _ = control_for_watchdog.send(WsMessage::Binary(bytes.into()));
+                            }
+                            KeepaliveTick::Idle => {}
+                        }
+                    }
+                });
+                task_handles.push(watchdog_handle);
+            }
+
             Self {
                 dispatcher,
                 endpoint,
@@ -195,6 +324,8 @@ impl RpcClient {
                 state_change_handler,
                 is_connected,
                 task_handles,
+                keepalive_config,
+                keepalive_state,
             }
         });
 
@@ -204,6 +335,27 @@ impl RpcClient {
 
     pub fn get_endpoint(&self) -> Arc<RpcServiceEndpoint<()>> {
         self.endpoint.clone()
+    }
+
+    /// The shared application-progress probe from this client's
+    /// keepalive configuration, when configured. Stamp it once per
+    /// application loop iteration via [`ProgressProbe::mark`].
+    pub fn progress(&self) -> Option<ProgressProbe> {
+        self.keepalive_config
+            .as_ref()
+            .and_then(|config| config.progress.clone())
+    }
+
+    /// Records application progress now (see [`progress`](Self::progress)).
+    pub fn mark_progress(&self) {
+        if let Some(probe) = self.progress() {
+            probe.mark();
+        }
+    }
+
+    /// The keepalive configuration this client was constructed with.
+    pub fn keepalive_config(&self) -> Option<&KeepaliveConfig> {
+        self.keepalive_config.as_ref()
     }
 }
 
@@ -217,6 +369,16 @@ impl muxio_rpc_service_endpoint::client_read_channel::ClientReadTarget for RpcCl
     }
     async fn shutdown(&self) {
         self.shutdown_async().await;
+    }
+
+    fn progress_probe(&self) -> Option<ProgressProbe> {
+        self.progress()
+    }
+
+    fn mark_progress_on_handler_completion(&self) -> bool {
+        self.keepalive_config
+            .as_ref()
+            .is_some_and(|config| config.mark_progress_on_handler_completion)
     }
 }
 

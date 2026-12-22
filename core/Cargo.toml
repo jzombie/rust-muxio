@@ -12,5 +12,11 @@ publish.workspace = true
 once_cell.workspace = true
 tracing.workspace = true
 
+# `std::time::Instant::now()` panics on `wasm32-unknown-unknown`;
+# keepalive uses a tiny internal monotonic clock backed by
+# `Performance.now()` (via `wasm-bindgen` extern) on that target only.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
 [lints]
 workspace = true

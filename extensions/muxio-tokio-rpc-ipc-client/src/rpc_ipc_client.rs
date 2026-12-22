@@ -1,5 +1,10 @@
 use interprocess::local_socket::{GenericNamespaced, ToNsName, tokio::prelude::*};
-use muxio_core::{frame::FrameDecodeError, rpc::RpcDispatcher};
+use muxio_core::frame::FrameDecodeError;
+use muxio_core::keepalive::{
+    KeepaliveConfig, KeepaliveFrame, KeepaliveFrameFilter, KeepaliveState, KeepaliveTick,
+    ProgressProbe, encode_keepalive_pong,
+};
+use muxio_core::rpc::RpcDispatcher;
 use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
 use muxio_rpc_service_endpoint::RpcServiceEndpoint;
 use std::{
@@ -33,12 +38,18 @@ pub struct RpcIpcClient {
     is_connected: Arc<AtomicBool>,
     task_handles: Vec<JoinHandle<()>>,
     disconnect_error: Arc<StdMutex<Option<String>>>,
+    keepalive_config: Option<KeepaliveConfig>,
+    keepalive_state: Arc<KeepaliveState>,
 }
 
 impl fmt::Debug for RpcIpcClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RpcIpcClient")
             .field("is_connected", &self.is_connected.load(Ordering::Relaxed))
+            .field(
+                "keepalive_ping_outstanding",
+                &self.keepalive_state.ping_outstanding(),
+            )
             .finish()
     }
 }
@@ -90,8 +101,27 @@ impl RpcIpcClient {
         dispatcher.fail_all_pending_requests(err);
     }
 
+    /// Connects with frame keepalive **enabled** by default
+    /// (`KeepaliveConfig::default()`: 5s ping / 15s idle), so a peer
+    /// that goes silent without closing its socket disconnects this
+    /// client through the usual shutdown path. Opt out with
+    /// `new_with_keepalive_config(socket_path, None)`; inbound pings
+    /// are answered either way.
     #[instrument]
     pub async fn new(socket_path: &str) -> Result<Arc<Self>, io::Error> {
+        Self::new_with_keepalive_config(socket_path, Some(KeepaliveConfig::default())).await
+    }
+
+    /// Connects with an explicit keepalive configuration (see
+    /// [`KeepaliveConfig`]). With `Some(config)` the client sends pings,
+    /// answers pings from its read/dispatch loop, and disconnects
+    /// through the usual shutdown path when the peer is silent for
+    /// longer than `idle_timeout`.
+    #[instrument(skip(keepalive_config))]
+    pub async fn new_with_keepalive_config(
+        socket_path: &str,
+        keepalive_config: Option<KeepaliveConfig>,
+    ) -> Result<Arc<Self>, io::Error> {
         let name = socket_path
             .to_ns_name::<GenericNamespaced>()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -102,23 +132,25 @@ impl RpcIpcClient {
 
         let (read_half, write_half) = tokio::io::split(stream);
         let write_half = std::sync::Arc::new(tokio::sync::Mutex::new(write_half));
-        let (app_tx, send_handle) =
-            muxio_rpc_service_caller::write_channel::spawn_write_loop(move |msg: Vec<u8>| {
-                let w = write_half.clone();
-                async move {
-                    use tokio::io::AsyncWriteExt;
-                    let res = w.lock().await.write_all(&msg).await.map_err(|_| ());
-                    // Decrement pending counter after the frame is flushed or dropped,
-                    // guarding against underflow if the counter was already zero
-                    // (e.g. after a failed send that already undid its increment).
-                    let _ = CLIENT_PENDING_WRITES.try_update(
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                        |v| if v == 0 { None } else { Some(v - 1) },
-                    );
-                    res
-                }
-            });
+        let (app_tx, control_tx, send_handle) =
+            muxio_rpc_service_caller::write_channel::spawn_priority_write_loop(
+                move |msg: Vec<u8>| {
+                    let w = write_half.clone();
+                    async move {
+                        use tokio::io::AsyncWriteExt;
+                        let res = w.lock().await.write_all(&msg).await.map_err(|_| ());
+                        // Decrement pending counter after the frame is flushed or dropped,
+                        // guarding against underflow if the counter was already zero
+                        // (e.g. after a failed send that already undid its increment).
+                        let _ = CLIENT_PENDING_WRITES.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |v| if v == 0 { None } else { Some(v - 1) },
+                        );
+                        res
+                    }
+                },
+            );
 
         let client = Arc::new_cyclic(|weak_client: &Weak<RpcIpcClient>| {
             let state_change_handler: RpcTransportStateChangeHandler =
@@ -127,37 +159,97 @@ impl RpcIpcClient {
             let dispatcher = Arc::new(TokioMutex::new(RpcDispatcher::new()));
             let endpoint = Arc::new(RpcServiceEndpoint::new());
             let disconnect_error = Arc::new(StdMutex::new(None::<String>));
+            let keepalive_state = Arc::new(KeepaliveState::new());
             let mut task_handles = Vec::new();
 
             task_handles.push(send_handle);
 
             let weak_for_read = weak_client.clone();
             let disconnect_error_for_read = disconnect_error.clone();
+            let keepalive_state_for_read = keepalive_state.clone();
+            let keepalive_config_for_read = keepalive_config.clone();
+            let pong_tx_for_read = control_tx.clone();
             let read_stream = futures_util::stream::unfold(
-                (read_half, vec![0u8; 64 * 1024]),
-                move |(mut r, mut buf)| {
+                (
+                    read_half,
+                    vec![0u8; 64 * 1024],
+                    KeepaliveFrameFilter::new(),
+                    keepalive_state_for_read,
+                    keepalive_config_for_read,
+                    pong_tx_for_read,
+                ),
+                move |(mut r, mut buf, mut filter, state, config, pong_tx)| {
                     let disconnect_error = disconnect_error_for_read.clone();
                     async move {
-                        let n = match r.read(&mut buf).await {
-                            Ok(0) => {
-                                if let Ok(mut guard) = disconnect_error.lock()
-                                    && guard.is_none()
-                                {
-                                    *guard = Some("unexpected EOF (connection closed)".to_string());
+                        // Loop over pure keepalive chunks within one poll:
+                        // pongs are generated here, in the stream the
+                        // dispatch loop pulls item-by-item, so a handler
+                        // wedged in dispatch stalls the next poll and
+                        // therefore stalls pong generation.
+                        loop {
+                            let n = match r.read(&mut buf).await {
+                                Ok(0) => {
+                                    if let Ok(mut guard) = disconnect_error.lock()
+                                        && guard.is_none()
+                                    {
+                                        *guard =
+                                            Some("unexpected EOF (connection closed)".to_string());
+                                    }
+                                    tracing::debug!("RPC-IPC client read EOF");
+                                    return None;
                                 }
-                                tracing::debug!("RPC-IPC client read EOF");
-                                return None;
-                            }
-                            Ok(n) => n,
-                            Err(e) => {
-                                tracing::warn!(error = ?e, "RPC-IPC client read failed");
-                                if let Ok(mut guard) = disconnect_error.lock() {
-                                    *guard = Some(e.to_string());
+                                Ok(n) => n,
+                                Err(e) => {
+                                    tracing::warn!(error = ?e, "RPC-IPC client read failed");
+                                    if let Ok(mut guard) = disconnect_error.lock() {
+                                        *guard = Some(e.to_string());
+                                    }
+                                    return None;
                                 }
-                                return None;
+                            };
+                            state.touch();
+                            let (data, controls) = match filter.feed(&buf[..n]) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "RPC-IPC client: framing error ({error:?}); disconnecting"
+                                    );
+                                    if let Ok(mut guard) = disconnect_error.lock()
+                                        && guard.is_none()
+                                    {
+                                        *guard = Some(format!("framing error: {error:?}"));
+                                    }
+                                    return None;
+                                }
+                            };
+                            if !data.is_empty() {
+                                state.note_data_frame();
                             }
-                        };
-                        Some((bytes::Bytes::copy_from_slice(&buf[..n]), (r, buf)))
+                            for control in controls {
+                                match control {
+                                    KeepaliveFrame::Ping { seq_id, payload } => {
+                                        let should_answer = config
+                                            .as_ref()
+                                            .map(|c| c.should_answer_ping())
+                                            .unwrap_or(true);
+                                        if should_answer {
+                                            let _ = pong_tx
+                                                .send(encode_keepalive_pong(seq_id, &payload));
+                                        }
+                                    }
+                                    KeepaliveFrame::Pong { payload } => {
+                                        state.on_pong(&payload);
+                                    }
+                                }
+                            }
+                            if data.is_empty() {
+                                continue;
+                            }
+                            return Some((
+                                bytes::Bytes::from(data),
+                                (r, buf, filter, state, config, pong_tx),
+                            ));
+                        }
                     }
                 },
             );
@@ -172,6 +264,50 @@ impl RpcIpcClient {
                 );
             task_handles.push(recv_handle);
 
+            if let Some(config) = keepalive_config.clone() {
+                let control_for_watchdog = control_tx.clone();
+                let weak_for_watchdog = weak_client.clone();
+                let state_for_watchdog = keepalive_state.clone();
+                let watchdog_handle = tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(config.tick_duration());
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let Some(client) = weak_for_watchdog.upgrade() else {
+                            break;
+                        };
+                        if !client.is_connected() {
+                            break;
+                        }
+                        match state_for_watchdog.tick(&config) {
+                            KeepaliveTick::TimedOut { idle_for } => {
+                                tracing::warn!(
+                                    "RPC-IPC client: keepalive idle timeout after {:?} of silence",
+                                    idle_for
+                                );
+                                if let Ok(mut guard) = client.disconnect_error.lock()
+                                    && guard.is_none()
+                                {
+                                    *guard = Some(format!(
+                                        "keepalive idle timeout: no frame from peer for {idle_for:?}"
+                                    ));
+                                }
+                                client.shutdown_async().await;
+                                for handle in &client.task_handles {
+                                    handle.abort();
+                                }
+                                break;
+                            }
+                            KeepaliveTick::SendPing(bytes) => {
+                                let _ = control_for_watchdog.send(bytes);
+                            }
+                            KeepaliveTick::Idle => {}
+                        }
+                    }
+                });
+                task_handles.push(watchdog_handle);
+            }
+
             Self {
                 dispatcher,
                 endpoint,
@@ -180,6 +316,8 @@ impl RpcIpcClient {
                 is_connected,
                 task_handles,
                 disconnect_error,
+                keepalive_config,
+                keepalive_state,
             }
         });
 
@@ -188,6 +326,29 @@ impl RpcIpcClient {
 
     pub fn get_endpoint(&self) -> Arc<RpcServiceEndpoint<()>> {
         self.endpoint.clone()
+    }
+
+    /// The shared application-progress probe from this client's
+    /// keepalive configuration, when configured. Stamp it once per
+    /// application loop iteration via [`ProgressProbe::mark`]; when it
+    /// goes stale the runtime withholds pongs and the server watchdog
+    /// disconnects this client.
+    pub fn progress(&self) -> Option<ProgressProbe> {
+        self.keepalive_config
+            .as_ref()
+            .and_then(|config| config.progress.clone())
+    }
+
+    /// Records application progress now (see [`progress`](Self::progress)).
+    pub fn mark_progress(&self) {
+        if let Some(probe) = self.progress() {
+            probe.mark();
+        }
+    }
+
+    /// The keepalive configuration this client was constructed with.
+    pub fn keepalive_config(&self) -> Option<&KeepaliveConfig> {
+        self.keepalive_config.as_ref()
     }
 }
 
@@ -201,6 +362,16 @@ impl muxio_rpc_service_endpoint::client_read_channel::ClientReadTarget for RpcIp
     }
     async fn shutdown(&self) {
         self.shutdown_async().await;
+    }
+
+    fn progress_probe(&self) -> Option<ProgressProbe> {
+        self.progress()
+    }
+
+    fn mark_progress_on_handler_completion(&self) -> bool {
+        self.keepalive_config
+            .as_ref()
+            .is_some_and(|config| config.mark_progress_on_handler_completion)
     }
 }
 

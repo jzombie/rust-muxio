@@ -856,6 +856,7 @@ version = "0.17.5-alpha"
 dependencies = [
  "once_cell",
  "tracing",
+ "wasm-bindgen",
 ]
 
 [[package]]
