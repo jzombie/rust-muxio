@@ -260,9 +260,6 @@ impl RpcIpcServer {
                                 break;
                             }
                         };
-                        if !data_bytes.is_empty() {
-                            context_for_reader.keepalive_state.note_data_frame();
-                        }
                         for control in control_frames {
                             match control {
                                 KeepaliveFrame::Ping { seq_id, payload } => {
@@ -414,6 +411,10 @@ impl RpcIpcServer {
                 },
             }
         }
+        // Flip disconnected IMMEDIATELY on supervisor exit — before the
+        // abort waits below — so new outbound calls stop at once.
+        is_connected.store(false, Ordering::SeqCst);
+
         if !writer_done {
             writer_handle.abort();
             let _ = tokio::time::timeout(Duration::from_millis(250), writer_handle).await;
@@ -423,7 +424,6 @@ impl RpcIpcServer {
             let _ = tokio::time::timeout(Duration::from_millis(250), reader_handle).await;
         }
 
-        is_connected.store(false, Ordering::SeqCst);
         let err = {
             let guard = server_disconnect_error
                 .lock()
@@ -433,20 +433,15 @@ impl RpcIpcServer {
                 None => FrameDecodeError::ReadAfterCancel,
             }
         };
-        let failed = tokio::time::timeout(Duration::from_secs(1), async {
-            context
-                .dispatcher
-                .lock()
-                .await
-                .fail_all_pending_requests(err);
-        })
-        .await
-        .is_ok();
-        if !failed {
-            tracing::warn!(
-                "RPC-IPC server: dispatcher lock for client {conn_id} unavailable during teardown"
-            );
-        }
+        // Reader/writer are aborted and awaited: no handler can hold the
+        // dispatcher now, so acquire it unconditionally. Skipping
+        // `fail_all_pending_requests` on a lock timeout would leave
+        // pending server-to-client RPC futures hung forever.
+        context
+            .dispatcher
+            .lock()
+            .await
+            .fail_all_pending_requests(err);
         if let Some(tx_event) = &self.event_tx {
             let _ = tx_event.send(RpcIpcServerEvent::ClientDisconnected(conn_id));
         }

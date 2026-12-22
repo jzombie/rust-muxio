@@ -101,11 +101,35 @@ jobs:
             # Host-run tests cannot catch `wasm32-unknown-unknown`-only
             # failures (e.g. `std::time::Instant::now()` panicking on
             # that target), so the WASM-facing crates are additionally
-            # type-checked for the real target, tests included.
+            # type-checked for the real target, tests included. The
+            # wasm client's tests are host-runnable only, so their
+            # file (and tokio dev-dependency) is gated to non-WASM
+            # targets — the client logic itself still runs natively
+            # in the host test matrix above.
             - name: Check WASM crates for wasm32-unknown-unknown
               run: |
                   cargo check --target wasm32-unknown-unknown -p muxio-core --tests
-                  cargo check --target wasm32-unknown-unknown -p muxio-wasm-rpc-client -p muxio-rpc-service-caller -p muxio-rpc-service-endpoint
+                  cargo check --target wasm32-unknown-unknown -p muxio-wasm-rpc-client --tests
+                  cargo check --target wasm32-unknown-unknown -p muxio-rpc-service-caller -p muxio-rpc-service-endpoint
+
+            # Type-checking is not execution: run the keepalive clock
+            # test on a real `wasm32-unknown-unknown` runtime (Node via
+            # wasm-bindgen-test-runner) so the `Performance.now()`
+            # clock is proven where `std::time::Instant` would panic.
+            # The runner version must exactly match the `wasm-bindgen`
+            # version in Cargo.lock (js-sys pins it): schema mismatch
+            # is a hard error in wasm-bindgen-test-runner.
+            - name: Install wasm-bindgen test runner
+              uses: taiki-e/install-action@v2
+              with:
+                  tool: wasm-bindgen@0.2.126
+
+            - name: Run WASM clock tests on wasm32-unknown-unknown
+              env:
+                  CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
+              run: |
+                  cargo test --target wasm32-unknown-unknown -p muxio-core --test wasm_clock
+                  cargo test --target wasm32-unknown-unknown -p muxio-core --lib wasm_instant
 
     test:
         name: test

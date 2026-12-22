@@ -9,12 +9,16 @@ use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
 use muxio_rpc_service_endpoint::{RpcServiceEndpoint, RpcServiceEndpointInterface};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
+// The handler is stored as a clonable `Arc` so lifecycle transitions
+// can snapshot it, drop every lock, and only then invoke it — a
+// callback that re-entrantly awaits `handle_connect` must not deadlock
+// on `state_change_handler` (or any other lock we hold).
 type RpcTransportStateChangeHandler =
-    Arc<Mutex<Option<Box<dyn Fn(RpcTransportState) + Send + Sync>>>>;
+    Arc<Mutex<Option<Arc<dyn Fn(RpcTransportState) + Send + Sync>>>>;
 
 /// A WASM-compatible RPC client.
 pub struct RpcWasmClient {
@@ -31,7 +35,26 @@ pub struct RpcWasmClient {
     /// a wedged handler stalls the next `read_bytes` (and therefore
     /// pong emission) at this gate, while `handle_disconnect` and
     /// re-entrant outbound calls remain free to take the dispatcher.
+    /// The gate is also *cancellable*: `handle_disconnect` /
+    /// `handle_connect` bump `generation`, which races in-flight
+    /// handler execution and drops its future, releasing the gate for
+    /// the next connection — WASM has no task handle to abort, so
+    /// generation + watch is the cancellation mechanism.
     read_gate: Arc<Mutex<()>>,
+    /// Monotonic connection generation: bumped on every connect and
+    /// disconnect. In-flight `read_bytes` work stamped with an older
+    /// generation must not mark progress or emit frames onto the new
+    /// connection.
+    generation: Arc<AtomicU64>,
+    generation_tx: watch::Sender<u64>,
+    /// Serializes `handle_connect`/`handle_disconnect` transitions so
+    /// a late disconnect from connection #1 can never fail/reset the
+    /// dispatcher of connection #2. Generation bumps happen
+    /// synchronously BEFORE awaiting this gate in both methods, so a
+    /// wedged `read_bytes` is cancelled immediately either way, and a
+    /// superseded transition returns at the gate without touching
+    /// shared state.
+    lifecycle_gate: Arc<Mutex<()>>,
 }
 
 impl RpcWasmClient {
@@ -62,22 +85,80 @@ impl RpcWasmClient {
             keepalive_state: Arc::new(KeepaliveState::new()),
             keepalive_filter: std::sync::Mutex::new(KeepaliveFrameFilter::new()),
             read_gate: Arc::new(Mutex::new(())),
+            generation: Arc::new(AtomicU64::new(0)),
+            generation_tx: watch::channel(0).0,
+            lifecycle_gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn bump_generation(&self) {
+        let next = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.generation_tx.send_modify(|current| *current = next);
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn is_current_generation(&self, generation: u64) -> bool {
+        generation == self.current_generation() && self.is_connected()
+    }
+
+    /// Future resolving when `generation` is superseded (disconnect
+    /// or reconnect). Subscribing at creation and comparing the
+    /// borrowed value first means a bump that already happened is
+    /// still observed immediately.
+    fn generation_cancelled(&self, generation: u64) -> impl std::future::Future<Output = ()> + '_ {
+        let mut rx = self.generation_tx.subscribe();
+        async move {
+            if *rx.borrow() != generation {
+                return;
+            }
+            let _ = rx.changed().await;
+        }
+    }
+
+    async fn state_change_handler_snapshot(
+        &self,
+    ) -> Option<Arc<dyn Fn(RpcTransportState) + Send + Sync>> {
+        self.state_change_handler.lock().await.clone()
     }
 
     /// Call this from your JavaScript glue code when the WebSocket `onopen` event fires.
     pub async fn handle_connect(&self) {
+        // Invalidate any in-flight read from a previous connection
+        // FIRST (synchronously, before any await): its handler future
+        // is raced against this generation and dropped, releasing
+        // `read_gate` for the new connection instead of deadlocking
+        // the reconnect behind a wedged handler.
+        self.bump_generation();
+        let generation = self.current_generation();
+        let lifecycle = self.lifecycle_gate.lock().await;
+        if generation != self.current_generation() {
+            return; // superseded by a newer transition while queued
+        }
+        // Reset the dispatcher wholesale: any mux/session state left
+        // by a cancelled connection must not collide with the new
+        // peer's fresh stream ids.
+        {
+            let mut dispatcher = self.dispatcher.lock().await;
+            dispatcher.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
+            *dispatcher = RpcDispatcher::new();
+        }
         // Fresh keepalive window and filter for the new connection: any
         // partial frame buffered from a previous socket must not leak in,
-        // and no outstanding ping / suppression / answered history may
-        // carry across reconnects.
+        // and no outstanding ping may carry across reconnects.
         self.keepalive_state.reset();
         if let Ok(mut filter) = self.keepalive_filter.lock() {
             *filter = KeepaliveFrameFilter::new();
         }
         self.is_connected.store(true, Ordering::SeqCst);
-        let guard = self.state_change_handler.lock().await;
-        if let Some(handler) = guard.as_ref() {
+        drop(lifecycle);
+        // Invoke with no locks held: the callback may re-enter.
+        if let Some(handler) = self.state_change_handler_snapshot().await {
             handler(RpcTransportState::Connected);
         }
     }
@@ -86,13 +167,31 @@ impl RpcWasmClient {
     /// Delegates to the endpoint's `read_bytes` which handles both prebuffered and
     /// streaming handler routing.
     pub async fn read_bytes(&self, bytes: &[u8]) {
+        if !self.is_connected() {
+            return;
+        }
+        let generation = self.current_generation();
         // Serialize dispatch at the read gate, never at the dispatcher:
         // handlers run WITHOUT the dispatcher lock (three-stage
         // decode / run / send, as on every other transport), so a
         // wedged handler stalls the next `read_bytes` call — and pong
         // emission — at the gate, while `handle_disconnect` and
         // re-entrant outbound RPC calls can still take the dispatcher.
-        let _gate = self.read_gate.lock().await;
+        // Gate acquisition races disconnect/reconnect: a generation
+        // bump drops this future instead of parking forever behind a
+        // wedged handler from a dead connection.
+        let _gate = match futures::future::select(
+            Box::pin(self.read_gate.lock()),
+            Box::pin(self.generation_cancelled(generation)),
+        )
+        .await
+        {
+            futures::future::Either::Left((guard, _)) => guard,
+            futures::future::Either::Right(_) => return,
+        };
+        if !self.is_current_generation(generation) {
+            return;
+        }
         self.keepalive_state.touch();
         let feed_result = {
             let mut filter = self
@@ -105,8 +204,13 @@ impl RpcWasmClient {
             Ok(result) => result,
             Err(error) => {
                 tracing::error!("WASM RPC client: framing error ({error:?}); disconnecting");
-                drop(_gate);
-                self.handle_disconnect().await;
+                // Only the current generation may tear the client
+                // down: a stale read must never disconnect a newer
+                // reconnect that superseded it.
+                if self.is_current_generation(generation) {
+                    drop(_gate);
+                    self.handle_disconnect().await;
+                }
                 return;
             }
         };
@@ -127,9 +231,6 @@ impl RpcWasmClient {
                 }
             }
         }
-        if !data.is_empty() {
-            self.keepalive_state.note_data_frame();
-        }
         if data.is_empty() {
             return;
         }
@@ -144,7 +245,23 @@ impl RpcWasmClient {
                 .await
                 .unwrap_or_default()
         };
-        let responses = self.endpoint.run_handlers((), requests).await;
+        // Race handler execution against disconnect/reconnect: on a
+        // generation bump the handler future is dropped (WASM has no
+        // task to abort), releasing `_gate` immediately so a reconnect
+        // can proceed, and this connection's stale responses are never
+        // stamped/emitted onto the next connection.
+        let responses = match futures::future::select(
+            Box::pin(self.endpoint.run_handlers((), requests)),
+            Box::pin(self.generation_cancelled(generation)),
+        )
+        .await
+        {
+            futures::future::Either::Left((responses, _)) => responses,
+            futures::future::Either::Right(_) => return,
+        };
+        if !self.is_current_generation(generation) {
+            return;
+        }
         if self
             .keepalive_config
             .as_ref()
@@ -155,6 +272,9 @@ impl RpcWasmClient {
         }
         if !responses.is_empty() {
             let mut dispatcher = self.dispatcher.lock().await;
+            if !self.is_current_generation(generation) {
+                return;
+            }
             let _ = self
                 .endpoint
                 .send_responses(&mut dispatcher, responses, on_emit);
@@ -163,14 +283,33 @@ impl RpcWasmClient {
 
     /// Call this from your JavaScript glue code when the WebSocket's `onclose` or `onerror` event fires.
     pub async fn handle_disconnect(&self) {
-        if self.is_connected.swap(false, Ordering::SeqCst) {
-            let guard = self.state_change_handler.lock().await;
-            if let Some(handler) = guard.as_ref() {
-                handler(RpcTransportState::Disconnected);
-            }
+        // Bump FIRST (synchronously): cancels any wedged handler
+        // holding `read_gate` and invalidates its generation, even
+        // though this future then awaits locks below.
+        self.bump_generation();
+        let generation = self.current_generation();
+        // Serialize against handle_connect: a disconnect that was
+        // superseded by a reconnect while queued here must not touch
+        // the new connection's dispatcher/is_connected at all.
+        let lifecycle = self.lifecycle_gate.lock().await;
+        if generation != self.current_generation() {
+            return;
+        }
+        if !self.is_connected.swap(false, Ordering::SeqCst) {
+            return; // already disconnected; a prior transition reset state
+        }
+        // Fail pending requests and reset the dispatcher wholesale so
+        // no orphaned mux/session state survives into a reconnect.
+        {
             let mut dispatcher = self.dispatcher.lock().await;
-            let error = FrameDecodeError::ReadAfterCancel; // Or an appropriate disconnection error
-            dispatcher.fail_all_pending_requests(error);
+            dispatcher.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
+            *dispatcher = RpcDispatcher::new();
+        }
+        drop(lifecycle);
+        // Invoke with no locks held: the callback may re-enter (e.g.
+        // await handle_connect for a reconnect) without deadlocking.
+        if let Some(handler) = self.state_change_handler_snapshot().await {
+            handler(RpcTransportState::Disconnected);
         }
     }
 
@@ -258,11 +397,14 @@ impl RpcServiceCallerInterface for RpcWasmClient {
         &self,
         handler: impl Fn(RpcTransportState) + Send + Sync + 'static,
     ) {
-        let mut state_handler = self.state_change_handler.lock().await;
-        *state_handler = Some(Box::new(handler));
-
+        {
+            let mut state_handler = self.state_change_handler.lock().await;
+            *state_handler = Some(Arc::new(handler));
+        }
+        // Invoke unlocked (snapshot clone) so a re-entrant callback
+        // cannot deadlock on the handler lock.
         if self.is_connected()
-            && let Some(h) = state_handler.as_ref()
+            && let Some(h) = self.state_change_handler_snapshot().await
         {
             h(RpcTransportState::Connected);
         }

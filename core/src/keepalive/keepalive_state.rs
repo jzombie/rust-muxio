@@ -13,16 +13,9 @@ pub const KEEPALIVE_STREAM_ID: u32 = u32::MAX;
 
 /// Encodes a keepalive `Ping` frame for `token`.
 ///
-/// The frame `seq_id` is deliberately constant `0` and the token lives
-/// only in the payload. Peers from releases predating frame keepalive
-/// feed ping frames into their RPC stream decoder: with a constant
-/// `seq_id` their frame mux buffers at most one ping frame (keyed by
-/// the already-consumed seq 0) and their RPC decoder absorbs a single
-/// 4-byte partial header — bounded, surfaced nowhere, and the stream
-/// stays fully usable. (With incrementing frame seq_ids their mux
-/// would instead deliver every ping into a phantom RPC request whose
-/// payload grows without bound.) A `Pong` echoes the payload token, so
-/// outstanding-ping matching is unaffected.
+/// The frame `seq_id` is constant `0` and the varying token rides in
+/// the payload; a `Pong` echoes the payload token, so
+/// outstanding-ping matching is unaffected by the constant seq.
 pub fn encode_keepalive_ping(token: u32) -> Vec<u8> {
     FrameCodec::encode(&Frame {
         stream_id: KEEPALIVE_STREAM_ID,
@@ -50,8 +43,10 @@ pub enum KeepaliveTick {
     Idle,
     /// Send these encoded `Ping` bytes through the connection write path.
     SendPing(Vec<u8>),
-    /// No frame has arrived within the idle timeout: tear the connection
-    /// down through the transport's usual disconnect path.
+    /// The peer is declared dead: either no frame has arrived within
+    /// the idle timeout, or an outstanding ping has gone unanswered
+    /// for the idle timeout. Tear the connection down through the
+    /// transport's usual disconnect path.
     TimedOut { idle_for: Duration },
 }
 
@@ -60,51 +55,41 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// All mutable keepalive bookkeeping behind one mutex, so every state
-/// transition (`tick`, `on_pong`, `touch`, `note_data_frame`) observes
-/// and updates one consistent snapshot sampled at a single instant —
-/// no torn reads across separate fields.
+/// transition (`tick`, `on_pong`, `touch`) observes and updates one
+/// consistent snapshot sampled at a single instant — no torn reads
+/// across separate fields.
 struct KeepaliveInner {
     /// Last frame of any kind received from the peer.
     last_seen: Instant,
-    /// Token of the ping currently awaiting pong reply, if any.
-    ping_outstanding: Option<u32>,
+    /// Token of the FIRST ping of the current unanswered streak, if any.
+    /// Re-probes advance `next_ping_token` only; any `Pong` whose token
+    /// falls in `[first_token, next_ping_token)` clears the streak (it
+    /// can be delayed past one or more re-probes by a slow handler or a
+    /// bulk-write backlog).
+    outstanding_first_token: Option<u32>,
     /// When the current outstanding-ping streak began (first unanswered
-    /// ping). Preserved across re-probes so degradation detection spans
-    /// the whole streak.
+    /// ping). Preserved across re-probes so the unanswered-ping timeout
+    /// spans the whole streak.
     outstanding_since: Option<Instant>,
     /// When the most recent ping was sent (re-probe cadence).
     last_ping_sent_at: Option<Instant>,
     next_ping_token: u32,
-    /// A non-control (data) frame arrived after the outstanding ping was
-    /// sent: the peer is alive and speaking RPC, whatever it thinks of
-    /// pings. Reset on every ping send.
-    data_after_ping: bool,
-    /// Any well-formed `Pong` ever received: the peer speaks keepalive.
-    ping_answered: bool,
-    /// Degraded compatibility mode: the peer proved liveness via data
-    /// for a full idle window without ever answering a ping, so it is
-    /// treated as a pre-keepalive peer — the watchdog is suppressed and
-    /// only a periodic re-probe ping is sent. Any later `Pong` clears
-    /// this and restores full keepalive.
-    ping_suppressed: bool,
 }
 
 impl KeepaliveInner {
     fn new(now: Instant) -> Self {
         Self {
             last_seen: now,
-            ping_outstanding: None,
+            outstanding_first_token: None,
             outstanding_since: None,
             last_ping_sent_at: None,
             next_ping_token: 0,
-            data_after_ping: false,
-            ping_answered: false,
-            ping_suppressed: false,
         }
     }
 }
 
 /// Per-connection keepalive bookkeeping, shared across transports.
+/// Both ends of a connection run this same state machine.
 ///
 /// Transports own the timer that drives [`tick`](Self::tick) (a tokio
 /// interval, a std thread sleep loop, or — for WASM — the host glue
@@ -130,10 +115,9 @@ impl KeepaliveState {
     }
 
     /// Resets all state for a new connection on a reused transport
-    /// object (WASM reconnects): clears any outstanding ping, degradation
-    /// latch, and answered history, and restarts the idle window. The
-    /// ping token counter keeps advancing so a late pong from the
-    /// previous connection can never match a fresh outstanding ping.
+    /// object (WASM reconnects) and restarts the idle window. The ping
+    /// token counter keeps advancing so a late pong from the previous
+    /// connection can never match a fresh outstanding ping.
     pub fn reset(&self) {
         let now = Instant::now();
         let mut inner = lock(&self.inner);
@@ -150,28 +134,6 @@ impl KeepaliveState {
         lock(&self.inner).last_seen = now;
     }
 
-    /// Records that a **data** frame (as opposed to a keepalive control
-    /// frame) arrived from the peer. Together with
-    /// [`touch`](Self::touch), transports call this for every forwarded
-    /// non-empty data chunk; it is what lets `tick` recognize a peer that
-    /// is alive and speaking RPC but never answers pings (a
-    /// pre-keepalive peer) and degrade gracefully instead of eventually
-    /// tearing down a healthy connection.
-    pub fn note_data_frame(&self) {
-        lock(&self.inner).data_after_ping = true;
-    }
-
-    /// `true` while degraded compatibility mode is active for this
-    /// connection (see `ping_suppressed` field docs).
-    pub fn ping_suppressed(&self) -> bool {
-        lock(&self.inner).ping_suppressed
-    }
-
-    /// `true` once any well-formed `Pong` has been received.
-    pub fn ping_answered(&self) -> bool {
-        lock(&self.inner).ping_answered
-    }
-
     /// Time since the last inbound frame.
     pub fn last_seen_elapsed(&self) -> Duration {
         let now = Instant::now();
@@ -185,12 +147,13 @@ impl KeepaliveState {
 
     /// `true` while a sent ping awaits its pong.
     pub fn ping_outstanding(&self) -> bool {
-        lock(&self.inner).ping_outstanding.is_some()
+        lock(&self.inner).outstanding_first_token.is_some()
     }
 
-    /// Handles an inbound `Pong`: any well-formed pong proves the peer
-    /// speaks keepalive (clears degraded mode), and a payload matching
-    /// the outstanding token clears the outstanding ping. Malformed
+    /// Handles an inbound `Pong`: a payload whose token falls within
+    /// the current unanswered streak `[first_token, next_ping_token)`
+    /// clears the streak — a valid pong delayed past a re-probe (slow
+    /// handler, bulk-write backlog) must still match. Malformed
     /// payloads are ignored.
     pub fn on_pong(&self, payload: &[u8]) {
         let Some(token) = payload
@@ -201,51 +164,52 @@ impl KeepaliveState {
             return;
         };
         let mut inner = lock(&self.inner);
-        inner.ping_answered = true;
-        inner.ping_suppressed = false;
-        if inner.ping_outstanding == Some(token) {
-            inner.ping_outstanding = None;
+        if let Some(first) = inner.outstanding_first_token
+            && token.wrapping_sub(first) < inner.next_ping_token.wrapping_sub(first)
+        {
+            inner.outstanding_first_token = None;
             inner.outstanding_since = None;
         }
     }
 
-    /// Marks a ping outstanding and returns its encoded bytes. Caller
-    /// must hold the inner lock. `now` is the tick's single sample.
+    /// Records a ping send and returns its encoded bytes. Caller must
+    /// hold the inner lock. `now` is the tick's single sample. Starting
+    /// a brand-new streak stamps `outstanding_since`/first token; a
+    /// re-probe within an existing streak preserves both, so the
+    /// unanswered-ping timeout and delayed-pong matching span the
+    /// whole streak.
     fn send_ping_locked(inner: &mut KeepaliveInner, now: Instant) -> KeepaliveTick {
         let token = inner.next_ping_token;
         inner.next_ping_token = inner.next_ping_token.wrapping_add(1);
-        if inner.ping_outstanding.is_none() {
+        if inner.outstanding_first_token.is_none() {
+            inner.outstanding_first_token = Some(token);
             inner.outstanding_since = Some(now);
         }
-        inner.ping_outstanding = Some(token);
         inner.last_ping_sent_at = Some(now);
-        inner.data_after_ping = false;
         KeepaliveTick::SendPing(encode_keepalive_ping(token))
     }
 
     /// Runs one watchdog tick under `config`:
     ///
-    /// 1. Degraded compatibility mode (peer proved alive via data for a
-    ///    full idle window without ever ponging — a pre-keepalive peer):
-    ///    no timeout enforcement, but a re-probe ping every
-    ///    `ping_interval` once idle past `idle_timeout`, in case the peer
-    ///    upgrades mid-connection; any `Pong` restores full keepalive via
-    ///    [`on_pong`](Self::on_pong).
-    /// 2. Degradation check: ping outstanding unanswered for longer
-    ///    than `idle_timeout` while data frames kept arriving →
-    ///    enter degraded mode instead of tearing down a healthy
-    ///    pre-keepalive peer.
-    /// 3. Silence longer than `idle_timeout` → [`KeepaliveTick::TimedOut`]
+    /// 1. Silence longer than `idle_timeout` → [`KeepaliveTick::TimedOut`]
     ///    (a stale progress probe can never mask a dead peer).
-    /// 4. Stale progress probe → [`KeepaliveTick::Idle`] (outbound pings
+    /// 2. A ping outstanding unanswered for longer than `idle_timeout`
+    ///    → [`KeepaliveTick::TimedOut`], even if data frames keep
+    ///    arriving: the peer's dispatch loop is wedged (its pongs are
+    ///    generated there) or its progress probe is stale, while some
+    ///    background task keeps producing data. Data proves the socket
+    ///    is open; only a pong proves the peer's loop is alive.
+    /// 3. Stale progress probe → [`KeepaliveTick::Idle`] (outbound pings
     ///    stop; the peer watchdog declares this end dead).
-    /// 5. Otherwise a ping is sent only once the peer has been silent
+    /// 4. Otherwise a ping is sent only once the peer has been silent
     ///    for at least `ping_interval` and at least `ping_interval` has
     ///    passed since the previous ping — busy connections emit no
     ///    pings, and ping cadence never exceeds `ping_interval` however
-    ///    often `tick` is polled. While a ping is outstanding, a re-probe
-    ///    (new token) is sent once the outstanding ping is older than
-    ///    `ping_interval` instead of going silent until the timeout.
+    ///    often `tick` is polled. While a ping is outstanding, a
+    ///    re-probe (new token, same streak) is sent only once the peer
+    ///    has been silent for at least `ping_interval` instead of going
+    ///    silent until the timeout; a `Pong` for any token in the
+    ///    streak still clears it (see [`on_pong`](Self::on_pong)).
     pub fn tick(&self, config: &KeepaliveConfig) -> KeepaliveTick {
         let now = Instant::now();
         let mut inner = lock(&self.inner);
@@ -254,46 +218,31 @@ impl KeepaliveState {
             .last_ping_sent_at
             .map(|sent_at| now.saturating_duration_since(sent_at));
 
-        if inner.ping_suppressed {
-            if config.progress_is_stale() {
-                return KeepaliveTick::Idle;
-            }
-            let ping_due = since_last_ping.is_none_or(|d| d >= config.ping_interval);
-            if idle_for > config.idle_timeout && ping_due {
-                return Self::send_ping_locked(&mut inner, now);
-            }
-            return KeepaliveTick::Idle;
-        }
-
-        let outstanding_for = inner
-            .outstanding_since
-            .filter(|_| inner.ping_outstanding.is_some())
-            .map(|since| now.saturating_duration_since(since));
-        if idle_for <= config.idle_timeout
-            && !inner.ping_answered
-            && inner.data_after_ping
-            && outstanding_for.is_some_and(|d| d > config.idle_timeout)
-        {
-            tracing::warn!(
-                "keepalive: peer sent data for {:?} without answering any ping; \
-                 treating it as a pre-keepalive peer and suppressing the watchdog",
-                config.idle_timeout
-            );
-            inner.ping_suppressed = true;
-            return KeepaliveTick::Idle;
-        }
-
         if idle_for > config.idle_timeout {
             return KeepaliveTick::TimedOut { idle_for };
+        }
+        let outstanding_for = inner
+            .outstanding_since
+            .filter(|_| inner.outstanding_first_token.is_some())
+            .map(|since| now.saturating_duration_since(since));
+        if outstanding_for.is_some_and(|d| d > config.idle_timeout) {
+            // Report the outstanding duration: it, not `idle_for`, is
+            // what crossed the threshold.
+            return KeepaliveTick::TimedOut {
+                idle_for: outstanding_for.unwrap_or(idle_for),
+            };
         }
         if config.progress_is_stale() {
             return KeepaliveTick::Idle;
         }
         let ping_due = since_last_ping.is_none_or(|d| d >= config.ping_interval);
-        if inner.ping_outstanding.is_some() {
+        if inner.outstanding_first_token.is_some() {
             // Re-probe rather than staying silent: the earlier ping may
-            // have been lost or delayed behind bulk writes.
-            return if ping_due {
+            // have been lost or delayed behind bulk writes. Gated on
+            // `ping_interval` of silence like every other ping: a peer
+            // actively sending data needs no re-probe (its pong is
+            // already on its way or the streak timeout will fire).
+            return if ping_due && idle_for >= config.ping_interval {
                 Self::send_ping_locked(&mut inner, now)
             } else {
                 KeepaliveTick::Idle
@@ -372,7 +321,6 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_millis(60);
         while std::time::Instant::now() < deadline {
             state.touch();
-            state.note_data_frame();
             assert_eq!(
                 state.tick(&config),
                 KeepaliveTick::Idle,
@@ -384,46 +332,37 @@ mod tests {
     }
 
     #[test]
-    fn data_without_pong_for_idle_window_degrades_then_pong_restores() {
+    fn delayed_pong_for_earlier_token_clears_streak_after_reprobes() {
         let state = KeepaliveState::new();
         let config = test_config();
-        wait_ping_due();
-        assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
-        // Peer keeps sending data (alive) but never pongs, for longer
-        // than the idle timeout: tick must degrade instead of timing out.
-        let deadline = std::time::Instant::now() + Duration::from_millis(200);
-        while std::time::Instant::now() < deadline && !state.ping_suppressed() {
-            state.touch();
-            state.note_data_frame();
-            let _ = state.tick(&config);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            state.ping_suppressed(),
-            "sustained data without pong must suppress the watchdog"
-        );
-        // Silence in degraded mode: no TimedOut, only a re-probe ping.
-        std::thread::sleep(Duration::from_millis(45));
-        match state.tick(&config) {
-            KeepaliveTick::SendPing(bytes) => {
-                let token = ping_token(&bytes);
-                // A pong to the re-probe restores full keepalive.
-                state.on_pong(&token.to_le_bytes());
-                assert!(!state.ping_suppressed());
-                assert!(state.ping_answered());
+        let mut tokens = Vec::new();
+        // Three pings (initial + re-probes) once silence passes
+        // `ping_interval`, simulating a pong delayed behind a slow
+        // handler past several re-probe cadences.
+        for _ in 0..3 {
+            wait_ping_due();
+            match state.tick(&config) {
+                KeepaliveTick::SendPing(bytes) => tokens.push(ping_token(&bytes)),
+                other => panic!("expected SendPing, got {other:?}"),
             }
-            other => panic!("expected re-probe SendPing in degraded mode, got {other:?}"),
         }
-        // Restored: silence past the idle timeout times out again.
-        std::thread::sleep(Duration::from_millis(45));
-        assert!(matches!(
-            state.tick(&config),
-            KeepaliveTick::TimedOut { .. }
-        ));
+        assert_eq!(tokens, vec![0, 1, 2]);
+        assert!(state.ping_outstanding());
+        // The ORIGINAL pong arrives late: it must still clear the streak
+        // even though the outstanding streak's newest token is 2.
+        state.on_pong(&tokens[0].to_le_bytes());
+        assert!(
+            !state.ping_outstanding(),
+            "delayed pong for an earlier streak token must clear the streak"
+        );
     }
 
     #[test]
-    fn peer_that_answered_once_never_degrades() {
+    fn unanswered_ping_times_out_even_while_data_keeps_arriving() {
+        // The peer's dispatch loop wedges (pongs stop) while a
+        // background task keeps sending data frames: `last_seen` stays
+        // fresh, but the outstanding ping crossing `idle_timeout`
+        // must still time the connection out.
         let state = KeepaliveState::new();
         let config = test_config();
         wait_ping_due();
@@ -431,86 +370,43 @@ mod tests {
             KeepaliveTick::SendPing(bytes) => ping_token(&bytes),
             other => panic!("expected SendPing, got {other:?}"),
         };
+        // This peer answered once, so it demonstrably speaks keepalive.
         state.on_pong(&token.to_le_bytes());
-        assert!(state.ping_answered());
-        // Data for longer than the idle window with a fresh ping
-        // outstanding: an answered peer must never be suppressed.
+        assert!(!state.ping_outstanding());
         wait_ping_due();
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
+        // Data keeps arriving (touch) but the new ping is never
+        // answered: past `idle_timeout` of outstanding, tick times out
+        // despite the fresh `last_seen`.
         let deadline = std::time::Instant::now() + Duration::from_millis(120);
+        let mut timed_out = None;
         while std::time::Instant::now() < deadline {
             state.touch();
-            state.note_data_frame();
-            let _ = state.tick(&config);
+            if let KeepaliveTick::TimedOut { idle_for } = state.tick(&config) {
+                timed_out = Some(idle_for);
+                break;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!state.ping_suppressed());
-    }
-
-    #[test]
-    fn pre_keepalive_peer_absorbs_pings_without_phantom_requests() {
-        // Simulate a previous-release peer: it has no keepalive filter,
-        // so ping frames go straight into its RpcDispatcher (exactly
-        // what pre-change transports did with every inbound chunk).
-        // With constant frame seq_id=0 the mux delivers only the first
-        // ping (a 4-byte partial RPC header, no events) and buffers the
-        // rest against the consumed seq — no error, no phantom request,
-        // and real traffic afterwards is unaffected.
-        use crate::rpc::{RpcDispatcher, RpcRequest};
-        let mut peer = RpcDispatcher::new();
-        let mut wire = Vec::new();
-        for token in 0..10u32 {
-            wire.extend_from_slice(&encode_keepalive_ping(token));
-        }
-        let active = peer
-            .read_bytes(&wire)
-            .expect("pre-change peer must not error on ping frames");
+        let idle_for = timed_out
+            .expect("an unanswered ping past idle_timeout must time out even while data arrives");
         assert!(
-            active.is_empty(),
-            "pings must not surface as RPC requests in a pre-change peer: {active:?}"
+            idle_for > config.idle_timeout,
+            "reported duration is the outstanding-ping age: {idle_for:?}"
         );
-
-        // A real request still flows through the same dispatcher.
-        let mut client = RpcDispatcher::new();
-        let mut call_bytes = Vec::new();
-        let _encoder = client
-            .call(
-                RpcRequest {
-                    rpc_method_id: 42,
-                    rpc_param_bytes: None,
-                    rpc_prebuffered_payload_bytes: Some(b"hi".to_vec()),
-                    is_finalized: true,
-                },
-                1024,
-                |bytes: &[u8]| call_bytes.extend_from_slice(bytes),
-                None::<Box<dyn FnMut(crate::rpc::rpc_internals::RpcStreamEvent) + Send>>,
-                false,
-            )
-            .expect("client call");
-        let active = peer
-            .read_bytes(&call_bytes)
-            .expect("real request after pings must decode");
-        assert_eq!(active.len(), 1);
-        assert_eq!(
-            peer.is_rpc_request_finalized(active[0]),
-            Some(true),
-            "real request must finalize normally after absorbed pings"
-        );
-        let request = peer.delete_rpc_request(active[0]).expect("request present");
-        assert_eq!(
-            request.rpc_prebuffered_payload_bytes.as_deref(),
-            Some(b"hi".as_ref())
+        assert!(
+            !state.is_timed_out(config.idle_timeout),
+            "last_seen is fresh — the timeout came from the outstanding ping"
         );
     }
 
     #[test]
-    fn silent_peer_without_data_never_degrades() {
+    fn silent_peer_times_out() {
         let state = KeepaliveState::new();
         let config = test_config();
         wait_ping_due();
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
         std::thread::sleep(Duration::from_millis(45));
-        assert!(!state.ping_suppressed());
         assert!(matches!(
             state.tick(&config),
             KeepaliveTick::TimedOut { .. }
@@ -559,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_outstanding_and_suppression() {
+    fn reset_clears_outstanding_and_restarts_idle_window() {
         let state = KeepaliveState::new();
         let config = test_config();
         wait_ping_due();
@@ -567,9 +463,9 @@ mod tests {
         assert!(state.ping_outstanding());
         state.reset();
         assert!(!state.ping_outstanding());
-        assert!(!state.ping_suppressed());
-        assert!(!state.ping_answered());
         // Fresh idle window: no immediate ping, no immediate timeout.
         assert_eq!(state.tick(&config), KeepaliveTick::Idle);
+        wait_ping_due();
+        assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
     }
 }

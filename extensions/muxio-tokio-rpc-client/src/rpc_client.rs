@@ -18,7 +18,7 @@ use std::{
 
 use tokio::{
     sync::{Mutex as TokioMutex, mpsc},
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as WsMessage};
 use tracing::{self, instrument};
@@ -33,6 +33,12 @@ pub struct RpcClient {
     state_change_handler: RpcTransportStateChangeHandler,
     is_connected: Arc<AtomicBool>,
     task_handles: Vec<JoinHandle<()>>,
+    /// Abort handles for the writer and reader tasks. Kept separately
+    /// from `task_handles` so `shutdown_async` can terminate the
+    /// writer (dropping the sink so the peer sees EOF/FIN promptly)
+    /// without aborting whichever task happens to be running it.
+    writer_abort: AbortHandle,
+    recv_abort: AbortHandle,
     keepalive_config: Option<KeepaliveConfig>,
     keepalive_state: Arc<KeepaliveState>,
 }
@@ -88,6 +94,15 @@ impl RpcClient {
 
     #[instrument(skip(self))]
     async fn shutdown_async(&self) {
+        // Terminate the writer task first (idempotent): dropping the
+        // sink delivers EOF/FIN to the peer promptly. Without this,
+        // `self.tx` keeps the priority write loop — and the socket —
+        // open for as long as the application retains this client,
+        // e.g. after a framing error or peer Close ended the read
+        // stream. The reader task is NOT aborted here: shutdown is
+        // often invoked BY the reader task, and aborting it would
+        // cancel this very teardown mid-flight.
+        self.writer_abort.abort();
         tracing::debug!(
             "Entered. Current is_connected: {}",
             self.is_connected.load(Ordering::Relaxed)
@@ -206,9 +221,6 @@ impl RpcClient {
                                         return None;
                                     }
                                 };
-                                if !data.is_empty() {
-                                    state.note_data_frame();
-                                }
                                 for control in controls {
                                     match control {
                                         KeepaliveFrame::Ping { seq_id, payload } => {
@@ -277,7 +289,9 @@ impl RpcClient {
                         let _ = emit_tx.send(WsMessage::Binary(bytes.into()));
                     },
                 );
+            let recv_abort = recv_handle.abort_handle();
             task_handles.push(recv_handle);
+            let writer_abort = ws_sender_handle.abort_handle();
             task_handles.push(ws_sender_handle);
 
             if let Some(config) = keepalive_config.clone() {
@@ -301,6 +315,14 @@ impl RpcClient {
                                     "RPC WebSocket client: keepalive idle timeout after {:?} of silence",
                                     idle_for
                                 );
+                                // Abort reader + writer BEFORE teardown
+                                // callbacks/failure run, so no task is
+                                // still active against the socket while
+                                // `Disconnected` fires. (This watchdog
+                                // task's own handle is aborted by the
+                                // loop below, after shutdown completes.)
+                                client.writer_abort.abort();
+                                client.recv_abort.abort();
                                 client.shutdown_async().await;
                                 for handle in &client.task_handles {
                                     handle.abort();
@@ -324,6 +346,8 @@ impl RpcClient {
                 state_change_handler,
                 is_connected,
                 task_handles,
+                writer_abort,
+                recv_abort,
                 keepalive_config,
                 keepalive_state,
             }

@@ -1,6 +1,16 @@
 //! Frame-level keepalive tests for the WASM client, driven directly
 //! (the JS glue is simulated by calling `read_bytes`/`keepalive_tick`
 //! and capturing the emit callback).
+//!
+//! These drive the client through a host tokio runtime, so the whole
+//! file is host-only: on `wasm32` targets it compiles to an empty
+//! test crate (the tokio dev-dependency is likewise gated to
+//! non-WASM targets in Cargo.toml, which is what allows
+//! `cargo check --target wasm32-unknown-unknown --tests` to pass).
+//! The WASM client itself is still exercised natively here in the
+//! host matrix, and its clock path runs on the real WASM target via
+//! `muxio-core`'s `wasm_clock` test.
+#![cfg(not(target_arch = "wasm32"))]
 use muxio_core::frame::{FrameCodec, FrameKind};
 use muxio_core::keepalive::{
     KeepaliveConfig, ProgressProbe, encode_keepalive_ping, encode_keepalive_pong,
@@ -54,8 +64,8 @@ async fn ping_is_answered_with_pong() {
 
 #[tokio::test]
 async fn ping_is_answered_even_when_keepalive_disabled() {
-    // Interop: a default-constructed client still answers pings from a
-    // keepalive-enabled peer, so skew does not break calls.
+    // A client with keepalive opted out still answers pings from a
+    // keepalive-enabled peer, so calls keep working.
     let (client, captured) = harness(None);
     client.handle_connect().await;
     client.read_bytes(&encode_keepalive_ping(5)).await;
@@ -90,40 +100,44 @@ async fn stale_probe_withholds_pong_and_resume_restores_it() {
     );
 }
 
+fn ping_count(captured: &Captured) -> usize {
+    frames(captured)
+        .iter()
+        .filter(|(kind, _)| *kind == FrameKind::Ping)
+        .count()
+}
+
 #[tokio::test]
-async fn tick_emits_ping_and_timeout_disconnects() {
+async fn tick_emits_ping_after_interval_and_timeout_disconnects() {
     let (client, captured) = harness(Some(fast_config()));
     client.handle_connect().await;
     assert!(client.is_connected());
 
-    // No ping until the peer has been silent for `ping_interval`.
+    // Fresh connection: no ping until the peer has been silent for at
+    // least `ping_interval`.
     client.keepalive_tick().await;
-    assert_eq!(
-        frames(&captured)
-            .iter()
-            .filter(|(kind, _)| *kind == FrameKind::Ping)
-            .count(),
-        0,
-        "a fresh connection must not ping immediately"
-    );
+    assert_eq!(ping_count(&captured), 0);
     tokio::time::sleep(Duration::from_millis(15)).await;
     client.keepalive_tick().await;
     assert_eq!(
-        frames(&captured)
-            .iter()
-            .filter(|(kind, _)| *kind == FrameKind::Ping)
-            .count(),
+        ping_count(&captured),
         1,
         "first tick after `ping_interval` of silence must emit exactly one Ping"
     );
+    // An immediate second tick emits nothing: the ping is outstanding
+    // and `ping_interval` has not elapsed.
+    client.keepalive_tick().await;
+    assert_eq!(ping_count(&captured), 1);
 
-    // Peer stays silent (no inbound frames) past the idle timeout.
+    // Peer stays silent (no inbound frames) past the idle timeout:
+    // the timeout wins over any re-probe and disconnects.
     tokio::time::sleep(Duration::from_millis(70)).await;
     client.keepalive_tick().await;
     assert!(
         !client.is_connected(),
         "tick past idle_timeout must run the disconnect path"
     );
+    assert_eq!(ping_count(&captured), 1);
 }
 
 #[tokio::test]
@@ -208,4 +222,155 @@ async fn data_frames_still_route_to_handlers_with_ping_stripped() {
             .any(|(kind, _)| matches!(kind, FrameKind::Open | FrameKind::Data | FrameKind::End)),
         "RPC response frames must be emitted"
     );
+}
+
+fn build_request(method_id: u64, payload: &[u8]) -> Vec<u8> {
+    use muxio_core::rpc::{RpcDispatcher, RpcRequest};
+    let mut scratch = RpcDispatcher::new();
+    let mut wire = Vec::new();
+    let encoder = scratch
+        .call(
+            RpcRequest {
+                rpc_method_id: method_id,
+                rpc_param_bytes: None,
+                rpc_prebuffered_payload_bytes: Some(payload.to_vec()),
+                is_finalized: true,
+            },
+            1024,
+            |bytes: &[u8]| wire.extend_from_slice(bytes),
+            None::<Box<dyn FnMut(muxio_core::rpc::rpc_internals::RpcStreamEvent) + Send>>,
+            true,
+        )
+        .expect("scratch call");
+    drop(encoder);
+    wire
+}
+
+#[tokio::test]
+async fn wedged_handler_disconnect_releases_gate_for_reconnect() {
+    // Regression test: a handler wedged past disconnect must not hold
+    // `read_gate` forever — `handle_disconnect`/`handle_connect` bump
+    // the generation, the wedged future is dropped, and the SAME
+    // client can serve the next connection.
+    let (client, captured) = harness(Some(fast_config()));
+
+    // Bytes arriving while disconnected are ignored entirely.
+    client.read_bytes(&encode_keepalive_ping(1)).await;
+    assert!(
+        frames(&captured).is_empty(),
+        "disconnected reads must be dropped"
+    );
+
+    client
+        .get_endpoint()
+        .register_prebuffered(
+            rpc_method_id!("keepalive.wasm.test.wedge"),
+            |_bytes, _ctx| async move {
+                std::future::pending::<Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>>()
+                    .await
+            },
+        )
+        .await
+        .expect("register wedge handler");
+    client
+        .get_endpoint()
+        .register_prebuffered(
+            rpc_method_id!("keepalive.wasm.test.echo"),
+            |request_bytes, _ctx| async move { Ok(request_bytes) },
+        )
+        .await
+        .expect("register echo handler");
+    client.handle_connect().await;
+
+    let wire = build_request(rpc_method_id!("keepalive.wasm.test.wedge"), b"wedge");
+    let wedged_client = client.clone();
+    let wedged = tokio::spawn(async move {
+        wedged_client.read_bytes(&wire).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !wedged.is_finished(),
+        "wedged handler must still be in flight before disconnect"
+    );
+
+    // Disconnect must return promptly despite the wedged handler, and
+    // the wedged read must be cancelled (gate released).
+    client.handle_disconnect().await;
+    tokio::time::timeout(Duration::from_secs(1), wedged)
+        .await
+        .expect("wedged read_bytes must be cancelled on disconnect")
+        .expect("wedged read task panicked");
+    assert!(!client.is_connected());
+
+    // Reconnect on the same client: reads (and pong answers) work again
+    // instead of deadlocking on the dead connection's gate.
+    client.handle_connect().await;
+    assert!(client.is_connected());
+    client.read_bytes(&encode_keepalive_ping(7)).await;
+    assert_eq!(
+        frames(&captured),
+        vec![(FrameKind::Pong, 7u32.to_le_bytes().to_vec())],
+        "reconnected client must answer pings again"
+    );
+
+    // Full RPC roundtrip on connection #2 from a FRESH dispatcher
+    // (new peer, stream ids from zero): the dispatcher was reset on
+    // disconnect/connect, so connection #1's orphaned mux/session
+    // state cannot collide with or corrupt this exchange. (The ping
+    // above never reached the dispatcher — this request does.)
+    captured.lock().unwrap().clear();
+    let echo_wire = build_request(rpc_method_id!("keepalive.wasm.test.echo"), b"roundtrip");
+    tokio::time::timeout(Duration::from_secs(1), client.read_bytes(&echo_wire))
+        .await
+        .expect("RPC roundtrip on reconnected client deadlocked");
+    let emitted = frames(&captured);
+    assert!(
+        emitted
+            .iter()
+            .any(|(kind, _)| matches!(kind, FrameKind::Data | FrameKind::End)),
+        "reconnected client must complete a full RPC roundtrip: {emitted:?}"
+    );
+}
+
+#[tokio::test]
+async fn stale_handler_completion_after_reconnect_emits_nothing() {
+    // A slow handler from connection #1 finishing after reconnect
+    // must not emit its response onto connection #2.
+    let (client, captured) = harness(Some(fast_config()));
+    client
+        .get_endpoint()
+        .register_prebuffered(
+            rpc_method_id!("keepalive.wasm.test.slow"),
+            |request_bytes, _ctx| async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok(request_bytes)
+            },
+        )
+        .await
+        .expect("register slow handler");
+    client.handle_connect().await;
+
+    let wire = build_request(rpc_method_id!("keepalive.wasm.test.slow"), b"stale");
+    let slow_client = client.clone();
+    let slow_read = tokio::spawn(async move {
+        slow_client.read_bytes(&wire).await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    client.handle_disconnect().await;
+    client.handle_connect().await;
+    captured.lock().unwrap().clear();
+
+    // Past the slow handler's would-be completion time.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(1), slow_read)
+        .await
+        .expect("stale read must finish (cancelled)")
+        .expect("stale read task panicked");
+    assert!(
+        frames(&captured).is_empty(),
+        "connection #1's stale response must not leak onto connection #2: {:?}",
+        frames(&captured)
+    );
+    assert!(client.is_connected());
 }

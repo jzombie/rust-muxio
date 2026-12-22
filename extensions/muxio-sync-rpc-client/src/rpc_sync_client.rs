@@ -4,15 +4,15 @@ use muxio_core::keepalive::{
     ProgressProbe, encode_keepalive_pong,
 };
 use muxio_core::rpc::RpcDispatcher;
+use muxio_rpc_service_caller::sync_transport::{MonitorSignal, WriteQueue};
 use muxio_rpc_service_caller::{RpcServiceCallerInterface, RpcTransportState};
 use muxio_rpc_service_endpoint::{RpcServiceEndpoint, RpcServiceEndpointInterface};
 use std::{
-    collections::VecDeque,
     fmt,
     io::{Read, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Arc, Condvar, Mutex as StdMutex,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -38,6 +38,10 @@ pub struct RpcSyncClient {
     is_connected: Arc<AtomicBool>,
     child: Arc<StdMutex<Option<Child>>>,
     keepalive_config: Option<KeepaliveConfig>,
+    /// Retained so `Drop` can wake the monitor thread immediately
+    /// (latched notification) instead of leaving it parked until the
+    /// next tick.
+    monitor_signal: MonitorSignal,
 }
 
 /// Bundled reader-thread inputs (keeps `spawn_reader` under the
@@ -67,14 +71,21 @@ fn run_teardown(
     dispatcher: &Arc<tokio::sync::Mutex<RpcDispatcher<'static>>>,
     write_queue: &WriteQueue,
     monitor_signal: &MonitorSignal,
+    graceful: bool,
 ) {
     if !is_connected.swap(false, Ordering::SeqCst) {
         return;
     }
-    // Wake the monitor (it may be the caller) and close the write
-    // queue so the writer thread drops the write half promptly.
+    // Wake the monitor (latched — it may be the caller, or may not
+    // have parked yet) and shut the write queue down: drained on
+    // clean EOF (half-close responses still deliver), discarded on
+    // timeout/framing errors.
     monitor_signal.notify();
-    write_queue.close();
+    if graceful {
+        write_queue.finish();
+    } else {
+        write_queue.abort();
+    }
     let guard = state_change_handler.blocking_lock();
     if let Some(handler) = guard.as_ref() {
         handler(RpcTransportState::Disconnected);
@@ -97,163 +108,6 @@ fn set_disconnect_error(disconnect_error: &Arc<StdMutex<Option<String>>>, messag
     }
 }
 
-/// Priority write queue shared by every emit path of one connection.
-///
-/// Two FIFO deques behind one mutex+condvar: control frames
-/// (keepalive `Ping`/`Pong`) always drain ahead of bulk data chunks,
-/// so a multi-megabyte streaming backlog cannot delay a pong past the
-/// peer's idle timeout (the head-of-line deadlock the async
-/// transports solve with a biased priority channel). The writer
-/// thread blocks in `pop` with zero idle wakeups; `close` (called by
-/// exactly-once teardown) discards pending items, wakes the writer,
-/// and it exits promptly, dropping the write half so the peer sees
-/// EOF instead of a half-open pipe held by a lingering thread.
-#[derive(Clone)]
-struct WriteQueue {
-    inner: Arc<(StdMutex<WriteQueueState>, Condvar)>,
-}
-
-struct WriteQueueState {
-    control: VecDeque<Vec<u8>>,
-    data: VecDeque<Vec<u8>>,
-    closed: bool,
-}
-
-impl WriteQueue {
-    fn new() -> Self {
-        Self {
-            inner: Arc::new((
-                StdMutex::new(WriteQueueState {
-                    control: VecDeque::new(),
-                    data: VecDeque::new(),
-                    closed: false,
-                }),
-                Condvar::new(),
-            )),
-        }
-    }
-
-    fn push_data(&self, chunk: Vec<u8>) {
-        let mut state = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if state.closed {
-            return;
-        }
-        state.data.push_back(chunk);
-        self.inner.1.notify_one();
-    }
-
-    fn push_control(&self, chunk: Vec<u8>) {
-        let mut state = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if state.closed {
-            return;
-        }
-        state.control.push_back(chunk);
-        self.inner.1.notify_one();
-    }
-
-    /// Discards pending items and wakes the writer to exit (dropping
-    /// the write half). Idempotent; later pushes are dropped.
-    fn close(&self) {
-        let mut state = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.closed = true;
-        state.control.clear();
-        state.data.clear();
-        self.inner.1.notify_all();
-    }
-
-    /// Blocks until an item is available; `None` once closed. Control
-    /// items always pop ahead of data items (FIFO within each class).
-    fn pop(&self) -> Option<Vec<u8>> {
-        let mut state = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        loop {
-            if state.closed {
-                return None;
-            }
-            if let Some(chunk) = state.control.pop_front() {
-                return Some(chunk);
-            }
-            if let Some(chunk) = state.data.pop_front() {
-                return Some(chunk);
-            }
-            state = self
-                .inner
-                .1
-                .wait(state)
-                .unwrap_or_else(|poison| poison.into_inner());
-        }
-    }
-}
-
-/// Shutdown signaling for the monitor thread: `wait` blocks until
-/// notified or a timeout elapses, so idle monitors spend zero wakeups
-/// polling. Teardown notifies; server close additionally latches the
-/// request flag the monitor checks on wake.
-#[derive(Clone)]
-struct MonitorSignal {
-    inner: Arc<(StdMutex<bool>, Condvar)>,
-}
-
-impl MonitorSignal {
-    fn new() -> Self {
-        Self {
-            inner: Arc::new((StdMutex::new(false), Condvar::new())),
-        }
-    }
-
-    fn notify(&self) {
-        let _guard = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        self.inner.1.notify_all();
-    }
-
-    /// Blocks until notified or `timeout` elapses (`None` = until
-    /// notified). Spurious wakeups are fine: callers re-check their
-    /// flags and recompute the remaining wait.
-    fn wait(&self, timeout: Option<std::time::Duration>) {
-        let guard = self
-            .inner
-            .0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        match timeout {
-            Some(duration) => {
-                let _ = self
-                    .inner
-                    .1
-                    .wait_timeout(guard, duration)
-                    .unwrap_or_else(|poison| poison.into_inner());
-            }
-            None => {
-                drop(
-                    self.inner
-                        .1
-                        .wait(guard)
-                        .unwrap_or_else(|poison| poison.into_inner()),
-                );
-            }
-        }
-    }
-}
-
 impl fmt::Debug for RpcSyncClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RpcSyncClient")
@@ -272,7 +126,10 @@ impl Drop for RpcSyncClient {
             let _ = child.wait();
         }
         self.shutdown_sync();
-        self.emit_tx.close();
+        // Wake the monitor immediately (latched) and discard queued
+        // writes: drop is abortive teardown, not a half-close drain.
+        self.monitor_signal.notify();
+        self.emit_tx.abort();
     }
 }
 
@@ -330,6 +187,7 @@ impl RpcSyncClient {
             is_connected: Arc::clone(&is_connected),
             child: Arc::new(StdMutex::new(None)),
             keepalive_config: keepalive_config.clone(),
+            monitor_signal: monitor_signal.clone(),
         });
 
         if let Some(config) = &keepalive_config {
@@ -417,14 +275,26 @@ impl RpcSyncClient {
         std::thread::Builder::new()
             .name("muxio-sync-keepalive".to_string())
             .spawn(move || {
+                // Monotonic next-tick deadline: spurious/early wakeups
+                // wait only the REMAINING time until the deadline,
+                // never a fresh full tick (which would drift the
+                // watchdog later and later).
+                let mut next_tick = std::time::Instant::now() + tick;
                 loop {
-                    // Blocked wait (zero idle wakeups): wakes on teardown
-                    // notification or when the next tick is due, whichever
-                    // comes first. Spurious wakeups just re-check flags.
-                    monitor_signal.wait(Some(tick));
-                    if !is_connected.load(Ordering::Relaxed) {
+                    if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
                         break;
                     }
+                    let remaining = next_tick.saturating_duration_since(std::time::Instant::now());
+                    // Blocked wait (zero idle wakeups): wakes on teardown
+                    // notification (latched — never lost) or at the deadline.
+                    monitor_signal.wait(Some(remaining));
+                    if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
+                        break;
+                    }
+                    if std::time::Instant::now() < next_tick {
+                        continue;
+                    }
+                    next_tick = std::time::Instant::now() + tick;
                     match keepalive_state.tick(&config) {
                         KeepaliveTick::TimedOut { idle_for } => {
                             set_disconnect_error(
@@ -440,6 +310,7 @@ impl RpcSyncClient {
                                 &dispatcher,
                                 &write_queue,
                                 &monitor_signal,
+                                false,
                             );
                             break;
                         }
@@ -471,6 +342,9 @@ impl RpcSyncClient {
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut keepalive_filter = KeepaliveFrameFilter::new();
+                // Clean EOF drains queued responses (half-close);
+                // framing/read errors abort the queue instead.
+                let mut graceful_eof = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
@@ -478,6 +352,7 @@ impl RpcSyncClient {
                                 &disconnect_error,
                                 "unexpected EOF (transport closed)",
                             );
+                            graceful_eof = true;
                             break;
                         }
                         Ok(n) => {
@@ -492,9 +367,6 @@ impl RpcSyncClient {
                                     break;
                                 }
                             };
-                            if !data.is_empty() {
-                                keepalive_state.note_data_frame();
-                            }
                             for control in controls {
                                 match control {
                                     KeepaliveFrame::Ping { seq_id, payload } => {
@@ -567,6 +439,7 @@ impl RpcSyncClient {
                     &dispatcher,
                     &emit_tx,
                     &monitor_signal,
+                    graceful_eof,
                 );
             })
             .expect("sync reader thread spawn failed");

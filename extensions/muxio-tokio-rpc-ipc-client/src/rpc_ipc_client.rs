@@ -17,7 +17,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     sync::{Mutex as TokioMutex, mpsc},
-    task::JoinHandle,
+    task::{AbortHandle, JoinHandle},
 };
 use tracing::{self, instrument};
 
@@ -30,13 +30,30 @@ static CLIENT_PENDING_WRITES: std::sync::atomic::AtomicUsize =
 type RpcTransportStateChangeHandler =
     Arc<StdMutex<Option<Box<dyn Fn(RpcTransportState) + Send + Sync>>>>;
 
+/// One outbound IPC write, tagged by priority class. The tag matters
+/// beyond ordering: `CLIENT_PENDING_WRITES` is incremented only for
+/// RPC data chunks (in `get_emit_fn`), so the write loop must
+/// decrement it only for `Data` — decrementing for control frames
+/// (keepalive Ping/Pong, which never incremented) corrupted the
+/// process-global counter on every ping/pong.
+enum IpcOutbound {
+    Data(Vec<u8>),
+    Control(Vec<u8>),
+}
+
 pub struct RpcIpcClient {
     dispatcher: Arc<TokioMutex<RpcDispatcher<'static>>>,
     endpoint: Arc<RpcServiceEndpoint<()>>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::UnboundedSender<IpcOutbound>,
     state_change_handler: RpcTransportStateChangeHandler,
     is_connected: Arc<AtomicBool>,
     task_handles: Vec<JoinHandle<()>>,
+    /// Abort handles for the writer and reader tasks, kept separately
+    /// from `task_handles` so `shutdown_async` can terminate the
+    /// writer (dropping the write half so the peer sees EOF promptly)
+    /// without aborting whichever task happens to be running it.
+    writer_abort: AbortHandle,
+    recv_abort: AbortHandle,
     disconnect_error: Arc<StdMutex<Option<String>>>,
     keepalive_config: Option<KeepaliveConfig>,
     keepalive_state: Arc<KeepaliveState>,
@@ -78,6 +95,15 @@ impl RpcIpcClient {
 
     #[instrument(skip(self))]
     async fn shutdown_async(&self) {
+        // Terminate the writer task first (idempotent): dropping the
+        // write half delivers EOF to the peer promptly. Without this,
+        // `self.tx` keeps the priority write loop — and the socket —
+        // open for as long as the application retains this client,
+        // e.g. after a framing error or EOF ended the read stream.
+        // The reader task is NOT aborted here: shutdown is often
+        // invoked BY the reader task, and aborting it would cancel
+        // this very teardown mid-flight.
+        self.writer_abort.abort();
         // Always mark disconnected and fail every pending stream, even if a
         // prior path already flipped the flag — otherwise a late disconnect
         // silently leaves client channels (and the UI waiting on them) hung.
@@ -134,19 +160,28 @@ impl RpcIpcClient {
         let write_half = std::sync::Arc::new(tokio::sync::Mutex::new(write_half));
         let (app_tx, control_tx, send_handle) =
             muxio_rpc_service_caller::write_channel::spawn_priority_write_loop(
-                move |msg: Vec<u8>| {
+                move |msg: IpcOutbound| {
                     let w = write_half.clone();
                     async move {
                         use tokio::io::AsyncWriteExt;
-                        let res = w.lock().await.write_all(&msg).await.map_err(|_| ());
-                        // Decrement pending counter after the frame is flushed or dropped,
-                        // guarding against underflow if the counter was already zero
-                        // (e.g. after a failed send that already undid its increment).
-                        let _ = CLIENT_PENDING_WRITES.try_update(
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                            |v| if v == 0 { None } else { Some(v - 1) },
-                        );
+                        let (bytes, is_data) = match msg {
+                            IpcOutbound::Data(bytes) => (bytes, true),
+                            IpcOutbound::Control(bytes) => (bytes, false),
+                        };
+                        let res = w.lock().await.write_all(&bytes).await.map_err(|_| ());
+                        // Decrement the pending counter ONLY for data
+                        // frames — the ones `get_emit_fn` incremented.
+                        // Control frames never incremented it. Guarded
+                        // against underflow if the counter was already
+                        // zero (e.g. after a failed send that already
+                        // undid its increment).
+                        if is_data {
+                            let _ = CLIENT_PENDING_WRITES.try_update(
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                                |v| if v == 0 { None } else { Some(v - 1) },
+                            );
+                        }
                         res
                     }
                 },
@@ -162,6 +197,7 @@ impl RpcIpcClient {
             let keepalive_state = Arc::new(KeepaliveState::new());
             let mut task_handles = Vec::new();
 
+            let writer_abort = send_handle.abort_handle();
             task_handles.push(send_handle);
 
             let weak_for_read = weak_client.clone();
@@ -222,9 +258,6 @@ impl RpcIpcClient {
                                     return None;
                                 }
                             };
-                            if !data.is_empty() {
-                                state.note_data_frame();
-                            }
                             for control in controls {
                                 match control {
                                     KeepaliveFrame::Ping { seq_id, payload } => {
@@ -233,8 +266,9 @@ impl RpcIpcClient {
                                             .map(|c| c.should_answer_ping())
                                             .unwrap_or(true);
                                         if should_answer {
-                                            let _ = pong_tx
-                                                .send(encode_keepalive_pong(seq_id, &payload));
+                                            let _ = pong_tx.send(IpcOutbound::Control(
+                                                encode_keepalive_pong(seq_id, &payload),
+                                            ));
                                         }
                                     }
                                     KeepaliveFrame::Pong { payload } => {
@@ -259,9 +293,10 @@ impl RpcIpcClient {
                     weak_for_read,
                     Box::pin(read_stream),
                     move |bytes: Vec<u8>| {
-                        let _ = emit_tx.send(bytes);
+                        let _ = emit_tx.send(IpcOutbound::Data(bytes));
                     },
                 );
+            let recv_abort = recv_handle.abort_handle();
             task_handles.push(recv_handle);
 
             if let Some(config) = keepalive_config.clone() {
@@ -292,6 +327,14 @@ impl RpcIpcClient {
                                         "keepalive idle timeout: no frame from peer for {idle_for:?}"
                                     ));
                                 }
+                                // Abort reader + writer BEFORE teardown
+                                // callbacks/failure run, so no task is
+                                // still active against the socket while
+                                // `Disconnected` fires. (This watchdog
+                                // task's own handle is aborted by the
+                                // loop below, after shutdown completes.)
+                                client.writer_abort.abort();
+                                client.recv_abort.abort();
                                 client.shutdown_async().await;
                                 for handle in &client.task_handles {
                                     handle.abort();
@@ -299,7 +342,7 @@ impl RpcIpcClient {
                                 break;
                             }
                             KeepaliveTick::SendPing(bytes) => {
-                                let _ = control_for_watchdog.send(bytes);
+                                let _ = control_for_watchdog.send(IpcOutbound::Control(bytes));
                             }
                             KeepaliveTick::Idle => {}
                         }
@@ -315,6 +358,8 @@ impl RpcIpcClient {
                 state_change_handler,
                 is_connected,
                 task_handles,
+                writer_abort,
+                recv_abort,
                 disconnect_error,
                 keepalive_config,
                 keepalive_state,
@@ -406,7 +451,7 @@ impl RpcServiceCallerInterface for RpcIpcClient {
                         "Client write queue depth exceeded threshold"
                     );
                 }
-                let send_result = tx.send(chunk);
+                let send_result = tx.send(IpcOutbound::Data(chunk));
                 match send_result {
                     Ok(_) => {
                         tracing::debug!("Emitted binary chunk ({} bytes) via mpsc.", chunk_len)

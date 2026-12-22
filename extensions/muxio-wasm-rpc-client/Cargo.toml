@@ -21,7 +21,13 @@ tracing = { workspace = true }
 wasm-bindgen = "0.2.114"
 wasm-bindgen-futures = "0.4.64"
 
-[dev-dependencies]
+# Host-only dev-dependencies: the integration tests drive the client
+# through a tokio runtime, and tokio's full feature set (mio) does not
+# compile for `wasm32-unknown-unknown`. Gating the DEPENDENCIES (not
+# just the test code) is what lets `cargo check --target
+# wasm32-unknown-unknown --tests` type-check the real target; the
+# tests themselves run natively in the host test matrix.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 

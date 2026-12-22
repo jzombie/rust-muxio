@@ -22,15 +22,18 @@ pub const DEFAULT_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// - refreshes a per-connection `last_seen` timestamp on **any** inbound
 ///   frame (data frames count as liveness, so busy connections need no
 ///   pings),
-/// - sends a `Ping` frame through the connection's existing write path
-///   once the peer has been silent for `ping_interval` (busy connections
-///   therefore emit no pings), at most one ping per `ping_interval`,
+/// - sends `Ping` frames through the connection's existing write path
+///   only once the peer has been silent for `ping_interval` (busy
+///   connections therefore emit no pings), at most one ping per
+///   `ping_interval`,
 /// - answers inbound `Ping` frames with `Pong` from the reader/dispatch
 ///   loop itself — never from a detached task — so a handler wedged inside
 ///   dispatch stalls pong generation and the peer watchdog fires,
 /// - tears the connection down through the exact same path as EOF when no
-///   frame has arrived for `idle_timeout` (pending requests fail and the
-///   transport's usual disconnect event fires, e.g. `ClientDisconnected`).
+///   frame has arrived for `idle_timeout`, or when an outstanding ping
+///   has gone unanswered for `idle_timeout` even while data frames keep
+///   arriving (pending requests fail and the transport's usual
+///   disconnect event fires, e.g. `ClientDisconnected`).
 ///
 /// `idle_timeout` should be generous — tens of seconds minimum in
 /// production. A laptop that suspends mid-session can reconnect at the
@@ -38,19 +41,6 @@ pub const DEFAULT_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// permanent ghost connection is not. All timing uses a monotonic
 /// instant (`Performance.now()` on WASM, `std` elsewhere), so
 /// wall-clock adjustments never trigger or suppress a timeout.
-///
-/// Skew with previous releases: frame `seq_id` is constant `0` (the
-/// varying token rides in the payload), so a pre-keepalive peer absorbs
-/// ping frames into bounded slack in its frame mux — no error, no
-/// phantom RPC request, calls and streams unaffected. If such a peer
-/// keeps sending data frames for a full `idle_timeout` without ever
-/// answering a ping, the endpoint recognizes it as a non-keepalive
-/// peer and degrades gracefully (watchdog suppressed, periodic
-/// re-probe; any later `Pong` restores full keepalive), so active
-/// legacy connections survive idle periods too. A legacy peer that is
-/// silent from the moment it connects is indistinguishable from a dead
-/// one and is eventually declared dead — upgrade both ends, which
-/// versioned endpoints/generations already enforce in practice.
 #[derive(Clone, Debug)]
 pub struct KeepaliveConfig {
     /// How often a `Ping` frame is sent when no ping is outstanding.

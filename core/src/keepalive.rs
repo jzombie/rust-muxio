@@ -4,16 +4,18 @@ mod keepalive_state;
 mod progress_probe;
 
 /// Monotonic instant used by all keepalive timing. `std::time::Instant`
-/// panics on `wasm32-unknown-unknown`, so WASM targets use the small
-/// internal `Performance.now()`-backed clock below; other targets use
-/// `std` directly.
-#[cfg(not(target_arch = "wasm32"))]
+/// panics on `wasm32-unknown-unknown`, so that target uses the small
+/// internal `Performance.now()`-backed clock below; every other target
+/// (including `wasm32-wasi*`, where `std` works natively) uses `std`
+/// directly. The gate must include `target_os = "unknown"` so WASI
+/// builds never pull in `wasm-bindgen` JS imports they cannot satisfy.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) type Instant = std::time::Instant;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(crate) use wasm_instant::Instant;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod wasm_instant {
     use std::ops::Add;
     use std::time::Duration;
@@ -39,11 +41,10 @@ mod wasm_instant {
     }
 
     fn duration_from_millis(millis: f64) -> Duration {
-        if millis <= 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64(millis / 1000.0)
-        }
+        // `try_from_secs_f64` rejects NaN, infinities, and negatives
+        // instead of panicking: a non-finite `performance.now()` must
+        // never crash keepalive timing.
+        Duration::try_from_secs_f64(millis / 1000.0).unwrap_or(Duration::ZERO)
     }
 
     impl Instant {
@@ -83,6 +84,41 @@ mod wasm_instant {
             Self {
                 millis: self.millis + duration.as_secs_f64() * 1000.0,
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Runs on a real `wasm32-unknown-unknown` runtime via
+        /// `wasm-bindgen-test` (see the `wasm_clock` integration test
+        /// and the CI `wasm_check` job): proves the `Performance.now()`
+        /// clock works where `std::time::Instant::now()` would panic.
+        #[wasm_bindgen_test::wasm_bindgen_test]
+        fn now_is_monotonic_and_finite_durations() {
+            let first = Instant::now();
+            let second = Instant::now();
+            assert!(second >= first, "monotonic clock must not go backwards");
+            assert_eq!(
+                second.saturating_duration_since(first),
+                duration_from_millis(second.millis - first.millis)
+            );
+            let later = first + Duration::from_secs(2);
+            assert_eq!(
+                later.saturating_duration_since(first),
+                Duration::from_secs(2)
+            );
+        }
+
+        #[wasm_bindgen_test::wasm_bindgen_test]
+        fn non_finite_and_negative_durations_are_zero_not_panics() {
+            assert_eq!(duration_from_millis(f64::NAN), Duration::ZERO);
+            assert_eq!(duration_from_millis(f64::INFINITY), Duration::ZERO);
+            assert_eq!(duration_from_millis(f64::NEG_INFINITY), Duration::ZERO);
+            assert_eq!(duration_from_millis(-1.0), Duration::ZERO);
+            assert_eq!(duration_from_millis(0.0), Duration::ZERO);
+            assert_eq!(duration_from_millis(1500.0), Duration::from_millis(1500));
         }
     }
 }

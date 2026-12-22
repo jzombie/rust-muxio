@@ -333,9 +333,6 @@ impl RpcServer {
                                 break;
                             }
                         };
-                        if !data_bytes.is_empty() {
-                            context.keepalive_state.note_data_frame();
-                        }
                         for control in control_frames {
                             match control {
                                 KeepaliveFrame::Ping { seq_id, payload } => {
@@ -481,7 +478,12 @@ impl RpcServer {
                 changed = close_rx.changed() => {
                     if changed.is_ok() && *close_rx.borrow() {
                         tracing::info!("Server supervisor: closing {} (server-initiated close)", addr);
-                        let _ = control_tx.send(Message::Close(None));
+                        // No Close frame is queued here: teardown below
+                        // aborts the writer first, then (explicit close
+                        // only) closes the sink directly under a timeout.
+                        // Sending to `control_tx` and racing the writer
+                        // for the sink lock stalled `close()` against a
+                        // backpressured socket.
                         exit_reason = ExitReason::ExplicitClose;
                         break;
                     }
@@ -515,26 +517,12 @@ impl RpcServer {
             }
         }
 
-        // Explicit close only: opportunistically flush a Close frame by
-        // closing the sink — bounded, and only when the sender lock is
-        // immediately available (no writer wedged in `send`).
-        if exit_reason == ExitReason::ExplicitClose {
-            let graceful = timeout(Duration::from_millis(250), async {
-                let mut sender = context.sender.lock().await;
-                if let Some(mut sink) = sender.take() {
-                    let _ = timeout(Duration::from_millis(250), sink.close()).await;
-                    drop(sink);
-                }
-            })
-            .await;
-            if graceful.is_err() {
-                tracing::warn!(
-                    "Server supervisor: graceful sink close for {} timed out; \
-                     aborting tasks instead",
-                    addr
-                );
-            }
-        }
+        // Flip disconnected IMMEDIATELY on supervisor exit: new outbound
+        // calls must stop at once, not after up to ~750ms of
+        // abort/sink-close timeouts below.
+        is_connected_atomic.store(false, Ordering::SeqCst);
+        tracing::debug!("Client {} connection status set to Disconnected.", addr);
+
         // Abort BEFORE touching the sender lock or dispatcher:
         // aborting cancels a writer wedged in `sink.send().await`
         // (releasing the sender lock) and a reader wedged in a handler.
@@ -546,32 +534,28 @@ impl RpcServer {
             reader_handle.abort();
             let _ = timeout(Duration::from_millis(250), reader_handle).await;
         }
-        // Now the sink can be dropped without waiting on a wedged
-        // writer, so the socket closes promptly even while an
-        // application-held context keeps `sender_arc` alive.
+        // The sender lock is now uncontended (any wedged writer was
+        // aborted above). Explicit close gets a graceful sink close —
+        // bounded — then the sink is dropped either way, so the socket
+        // closes promptly even while an application-held context keeps
+        // `sender_arc` alive.
         if let Ok(mut sender) = timeout(Duration::from_millis(250), context.sender.lock()).await
-            && let Some(sink) = sender.take()
+            && let Some(mut sink) = sender.take()
         {
+            if exit_reason == ExitReason::ExplicitClose {
+                let _ = timeout(Duration::from_millis(250), sink.close()).await;
+            }
             drop(sink);
         }
 
-        // Execution reaches here when the connection is considered disconnected.
-        is_connected_atomic.store(false, Ordering::SeqCst);
-        tracing::debug!("Client {} connection status set to Disconnected.", addr);
-
-        match timeout(Duration::from_secs(1), context.dispatcher.lock()).await {
-            Ok(mut dispatcher_guard) => {
-                dispatcher_guard.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
-                tracing::debug!("Dispatcher for {} failed all pending requests.", addr);
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "Server supervisor: dispatcher lock for {} unavailable during teardown; \
-                     pending requests may remain unresolved",
-                    addr
-                );
-            }
-        }
+        // The reader is aborted and awaited, so no handler can hold the
+        // dispatcher any more: acquire it unconditionally. Skipping
+        // `fail_all_pending_requests` on a lock timeout would leave
+        // pending server-to-client RPC futures hung forever.
+        let mut dispatcher_guard = context.dispatcher.lock().await;
+        dispatcher_guard.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
+        tracing::debug!("Dispatcher for {} failed all pending requests.", addr);
+        drop(dispatcher_guard);
 
         if let Some(tx_event) = event_tx {
             let _ = tx_event.send(RpcServerEvent::ClientDisconnected(addr));
