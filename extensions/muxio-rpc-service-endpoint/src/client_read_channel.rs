@@ -1,6 +1,5 @@
 use crate::{RpcServiceEndpoint, RpcServiceEndpointInterface};
 use bytes::Bytes;
-use muxio_core::keepalive::ProgressProbe;
 use muxio_core::rpc::RpcDispatcher;
 use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
@@ -11,21 +10,6 @@ pub trait ClientReadTarget: Send + Sync + 'static {
     fn dispatcher(&self) -> Arc<Mutex<RpcDispatcher<'static>>>;
     fn endpoint(&self) -> Arc<RpcServiceEndpoint<()>>;
     async fn shutdown(&self);
-
-    /// Optional application-progress probe from the transport's
-    /// keepalive configuration. The read loop stamps it after handler
-    /// completion when [`mark_progress_on_handler_completion`](Self::mark_progress_on_handler_completion)
-    /// is set.
-    fn progress_probe(&self) -> Option<ProgressProbe> {
-        None
-    }
-
-    /// Whether handler completion in the read loop should stamp the
-    /// progress probe. Defaults to `false` (pure runtime keepalive plus
-    /// any manual application stamps).
-    fn mark_progress_on_handler_completion(&self) -> bool {
-        false
-    }
 }
 
 /// Spawn a background task that reads bytes from `rx`, feeds them through
@@ -72,11 +56,6 @@ where
                     .unwrap_or_default()
             };
             let responses = endpoint.run_handlers((), requests).await;
-            if client.mark_progress_on_handler_completion()
-                && let Some(probe) = client.progress_probe()
-            {
-                probe.mark();
-            }
             if !responses.is_empty() {
                 let mut dispatcher = dispatcher_arc.lock().await;
                 let _ = endpoint.send_responses(&mut dispatcher, responses, adapt);

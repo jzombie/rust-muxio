@@ -156,11 +156,17 @@ impl RpcWasmClient {
             *filter = KeepaliveFrameFilter::new();
         }
         self.is_connected.store(true, Ordering::SeqCst);
-        drop(lifecycle);
-        // Invoke with no locks held: the callback may re-enter.
+        // Snapshot + invoke BEFORE dropping the lifecycle gate (the
+        // handler mutex itself is already dropped by the snapshot):
+        // a concurrent transition parks on the gate until this
+        // callback returns, so Connected/Disconnected notifications
+        // are always delivered in lifecycle order and can never
+        // overtake each other. The callback is a synchronous `Fn`
+        // and cannot await the gate from inside the invocation.
         if let Some(handler) = self.state_change_handler_snapshot().await {
             handler(RpcTransportState::Connected);
         }
+        drop(lifecycle);
     }
 
     /// Call this from your JavaScript glue code when the WebSocket receives a message.
@@ -262,14 +268,6 @@ impl RpcWasmClient {
         if !self.is_current_generation(generation) {
             return;
         }
-        if self
-            .keepalive_config
-            .as_ref()
-            .is_some_and(|c| c.mark_progress_on_handler_completion)
-            && let Some(probe) = self.progress()
-        {
-            probe.mark();
-        }
         if !responses.is_empty() {
             let mut dispatcher = self.dispatcher.lock().await;
             if !self.is_current_generation(generation) {
@@ -305,12 +303,13 @@ impl RpcWasmClient {
             dispatcher.fail_all_pending_requests(FrameDecodeError::ReadAfterCancel);
             *dispatcher = RpcDispatcher::new();
         }
-        drop(lifecycle);
-        // Invoke with no locks held: the callback may re-enter (e.g.
-        // await handle_connect for a reconnect) without deadlocking.
+        // Snapshot + invoke before dropping the gate (see
+        // `handle_connect`): keeps callback order strictly lifecycle
+        // order even if this future suspends on the snapshot lock.
         if let Some(handler) = self.state_change_handler_snapshot().await {
             handler(RpcTransportState::Disconnected);
         }
+        drop(lifecycle);
     }
 
     /// A helper method to check the connection status.
@@ -397,12 +396,16 @@ impl RpcServiceCallerInterface for RpcWasmClient {
         &self,
         handler: impl Fn(RpcTransportState) + Send + Sync + 'static,
     ) {
+        // Hold the lifecycle gate across register + the initial
+        // Connected notification: `is_connected` is only consulted
+        // after the handler is installed, under the same gate the
+        // connect/disconnect transitions serialize on, so a
+        // concurrent disconnect cannot race the initial callback.
+        let _lifecycle = self.lifecycle_gate.lock().await;
         {
             let mut state_handler = self.state_change_handler.lock().await;
             *state_handler = Some(Arc::new(handler));
         }
-        // Invoke unlocked (snapshot clone) so a re-entrant callback
-        // cannot deadlock on the handler lock.
         if self.is_connected()
             && let Some(h) = self.state_change_handler_snapshot().await
         {

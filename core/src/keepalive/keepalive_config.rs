@@ -52,12 +52,6 @@ pub struct KeepaliveConfig {
     /// outbound pings) are gated on probe freshness; see
     /// [`ProgressProbe`].
     pub progress: Option<ProgressProbe>,
-    /// When `true` and a progress probe is configured, the dispatch loop
-    /// stamps the probe after each handler completion, so server
-    /// applications whose work happens in handlers get progress marks for
-    /// free. Client applications with an external main loop stamp the
-    /// probe manually instead.
-    pub mark_progress_on_handler_completion: bool,
 }
 
 impl Default for KeepaliveConfig {
@@ -74,9 +68,11 @@ impl KeepaliveConfig {
     ///
     /// # Panics
     ///
-    /// Panics if either duration is zero or if `idle_timeout` is not
-    /// greater than `ping_interval` — such a configuration would ping
-    /// faster than the watchdog can observe a reply.
+    /// Panics if either duration is zero, if `idle_timeout` does not
+    /// exceed `ping_interval`, or if the gap between them is under
+    /// 2ms — a ping sent at `ping_interval` must leave at least 1ms
+    /// of RTT headroom before the idle timeout (matching the 1ms
+    /// floor in [`tick_duration`](Self::tick_duration)).
     pub fn new(ping_interval: Duration, idle_timeout: Duration) -> Self {
         assert!(
             !ping_interval.is_zero(),
@@ -90,11 +86,14 @@ impl KeepaliveConfig {
             idle_timeout > ping_interval,
             "keepalive idle_timeout ({idle_timeout:?}) must exceed ping_interval ({ping_interval:?})"
         );
+        assert!(
+            idle_timeout.saturating_sub(ping_interval) >= Duration::from_millis(2),
+            "keepalive idle_timeout ({idle_timeout:?}) leaves too little room after ping_interval ({ping_interval:?}): need a gap of at least 2ms between them"
+        );
         Self {
             ping_interval,
             idle_timeout,
             progress: None,
-            mark_progress_on_handler_completion: false,
         }
     }
 
@@ -104,19 +103,16 @@ impl KeepaliveConfig {
         self
     }
 
-    /// Opts in to stamping the progress probe after handler completion in
-    /// the dispatch loop.
-    pub fn with_mark_progress_on_handler_completion(mut self, mark: bool) -> Self {
-        self.mark_progress_on_handler_completion = mark;
-        self
-    }
-
-    /// How often a transport should run its keepalive tick: no slower than
-    /// `ping_interval` (so pings go out on schedule) and never more than
-    /// half the idle timeout between checks (so teardown is timely).
+    /// How often a fixed-rate external driver should poll `tick`: the
+    /// WASM host glue (`setInterval`) is the only such driver — the
+    /// in-process transports sleep until
+    /// [`KeepaliveState::next_deadline`](super::KeepaliveState::next_deadline)
+    /// instead. The bound leaves half the ping-to-timeout gap after the
+    /// latest possible ping for its pong to return, so a fixed poller
+    /// always emits a ping before the idle timeout can fire.
     pub fn tick_duration(&self) -> Duration {
-        let half_timeout = self.idle_timeout / 2;
-        std::cmp::min(self.ping_interval, half_timeout).max(Duration::from_millis(1))
+        let rtt_headroom = self.idle_timeout.saturating_sub(self.ping_interval) / 2;
+        std::cmp::min(self.ping_interval, rtt_headroom).max(Duration::from_millis(1))
     }
 
     /// `true` when a progress probe is configured and has not been stamped
@@ -145,7 +141,6 @@ mod tests {
         assert_eq!(config.ping_interval, Duration::from_secs(5));
         assert_eq!(config.idle_timeout, Duration::from_secs(15));
         assert!(config.progress.is_none());
-        assert!(!config.mark_progress_on_handler_completion);
         assert!(config.should_answer_ping());
     }
 
@@ -156,15 +151,32 @@ mod tests {
         let config = KeepaliveConfig::new(Duration::from_secs(10), Duration::from_secs(15));
         assert_eq!(
             config.tick_duration(),
-            Duration::from_millis(7500),
-            "half the idle timeout bounds the tick when ping_interval is larger"
+            Duration::from_millis(2500),
+            "half the ping-to-timeout gap bounds the tick, so a ping is always emitted with RTT headroom before the timeout"
         );
+        let config = KeepaliveConfig::new(Duration::from_millis(100), Duration::from_millis(150));
+        assert_eq!(config.tick_duration(), Duration::from_millis(25));
     }
 
     #[test]
     #[should_panic(expected = "must exceed ping_interval")]
     fn rejects_timeout_not_exceeding_ping() {
         let _ = KeepaliveConfig::new(Duration::from_secs(15), Duration::from_secs(15));
+    }
+
+    #[test]
+    #[should_panic(expected = "too little room")]
+    fn rejects_gap_too_tight_for_a_reply() {
+        // idle (11ms) - ping (10ms) = 1ms < 2ms, and idle < 2 * ping.
+        let _ = KeepaliveConfig::new(Duration::from_millis(10), Duration::from_millis(11));
+    }
+
+    #[test]
+    #[should_panic(expected = "too little room")]
+    fn rejects_sub_millisecond_gap_despite_double_timeout() {
+        // idle == 2 * ping passes a ratio check, but the 500µs gap
+        // leaves < 1ms of RTT headroom — below tick_duration's floor.
+        let _ = KeepaliveConfig::new(Duration::from_micros(500), Duration::from_millis(1));
     }
 
     #[test]

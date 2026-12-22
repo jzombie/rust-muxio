@@ -351,3 +351,22 @@ async fn resumed_progress_probe_before_timeout_keeps_alive() {
         .expect("echo after resumed probe marks");
     assert_eq!(response, b"probe resumed".to_vec());
 }
+
+#[tokio::test]
+async fn tight_ping_interval_config_stays_connected() {
+    // Regression for fixed-period watchdog aliasing: with
+    // `ping_interval (100ms) < idle_timeout (150ms) < 2 * ping_interval`,
+    // a fixed tick at the old `tick_duration` (75ms) would observe
+    // Idle at 75ms and TimedOut at 150ms having sent zero pings. The
+    // deadline-driven watchdogs ping at 100ms instead, well inside
+    // the 150ms window, on both ends.
+    let config = || KeepaliveConfig::new(Duration::from_millis(100), Duration::from_millis(150));
+    let (_server, client, handle) = start_connected(Some(config()), Some(config()), false).await;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(client.is_connected());
+    assert!(handle.is_connected());
+    let response = Echo::call(&*client, b"tight config".to_vec())
+        .await
+        .expect("echo after idle period under tight ping/idle config");
+    assert_eq!(response, b"tight config".to_vec());
+}

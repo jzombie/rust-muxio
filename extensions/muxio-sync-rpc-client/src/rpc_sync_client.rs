@@ -271,30 +271,23 @@ impl RpcSyncClient {
         config: KeepaliveConfig,
         monitor_signal: MonitorSignal,
     ) {
-        let tick = config.tick_duration();
         std::thread::Builder::new()
             .name("muxio-sync-keepalive".to_string())
             .spawn(move || {
-                // Monotonic next-tick deadline: spurious/early wakeups
-                // wait only the REMAINING time until the deadline,
-                // never a fresh full tick (which would drift the
-                // watchdog later and later).
-                let mut next_tick = std::time::Instant::now() + tick;
                 loop {
                     if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
                         break;
                     }
-                    let remaining = next_tick.saturating_duration_since(std::time::Instant::now());
-                    // Blocked wait (zero idle wakeups): wakes on teardown
-                    // notification (latched — never lost) or at the deadline.
-                    monitor_signal.wait(Some(remaining));
+                    // Park until the state machine's exact next
+                    // deadline (next ping / timeout). Inbound frames
+                    // only move that deadline later, so they never
+                    // need to wake this monitor; an early wake ticks
+                    // `Idle` and recomputes. Zero idle wakeups.
+                    let wait = keepalive_state.next_deadline(&config);
+                    monitor_signal.wait(Some(wait));
                     if !is_connected.load(Ordering::Relaxed) || monitor_signal.is_terminated() {
                         break;
                     }
-                    if std::time::Instant::now() < next_tick {
-                        continue;
-                    }
-                    next_tick = std::time::Instant::now() + tick;
                     match keepalive_state.tick(&config) {
                         KeepaliveTick::TimedOut { idle_for } => {
                             set_disconnect_error(
@@ -409,14 +402,6 @@ impl RpcSyncClient {
                             };
                             let responses =
                                 futures_executor::block_on(endpoint.run_handlers((), requests));
-                            if keepalive_config
-                                .as_ref()
-                                .is_some_and(|c| c.mark_progress_on_handler_completion)
-                                && let Some(probe) =
-                                    keepalive_config.as_ref().and_then(|c| c.progress.clone())
-                            {
-                                probe.mark();
-                            }
                             if !responses.is_empty() {
                                 let mut dispatcher_guard =
                                     futures_executor::block_on(dispatcher.lock());

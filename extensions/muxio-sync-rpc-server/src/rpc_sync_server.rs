@@ -335,13 +335,9 @@ impl RpcSyncServer {
         monitor_signal: MonitorSignal,
         disconnect_error: Arc<StdMutex<Option<String>>>,
     ) {
-        let tick_interval = keepalive_config
-            .as_ref()
-            .map(|config| config.tick_duration());
         std::thread::Builder::new()
             .name("muxio-sync-srv-keepalive".to_string())
             .spawn(move || {
-                let mut next_tick = tick_interval.map(|d| std::time::Instant::now() + d);
                 loop {
                     if !teardown.is_connected.load(Ordering::Relaxed) {
                         break;
@@ -351,17 +347,30 @@ impl RpcSyncServer {
                         teardown.run(false);
                         break;
                     }
-                    let wait = next_tick
-                        .map(|due| due.saturating_duration_since(std::time::Instant::now()));
+                    // Park until the state machine's exact next
+                    // deadline (or forever, when keepalive is disabled,
+                    // until a close/teardown notification lands).
+                    let wait = keepalive_config
+                        .as_ref()
+                        .map(|config| keepalive_state.next_deadline(config));
                     monitor_signal.wait(wait);
-                    let tick_due =
-                        next_tick.is_some_and(|due| std::time::Instant::now() >= due);
-                    if tick_due {
-                        next_tick = tick_interval.map(|d| std::time::Instant::now() + d);
+                    // Post-wait recheck BEFORE any tick: the wake may
+                    // be `close()`/teardown landing exactly as the
+                    // deadline expires, and a tick here would push a
+                    // spurious Ping after close or overwrite the
+                    // "server closed connection" error.
+                    if !teardown.is_connected.load(Ordering::Relaxed) {
+                        break;
                     }
-                    if tick_due
-                        && let Some(config) = &keepalive_config
-                    {
+                    if monitor_signal.close_requested() {
+                        set_disconnect_error(&disconnect_error, "server closed connection");
+                        teardown.run(false);
+                        break;
+                    }
+                    if monitor_signal.is_terminated() {
+                        break;
+                    }
+                    if let Some(config) = &keepalive_config {
                         match keepalive_state.tick(config) {
                             KeepaliveTick::TimedOut { idle_for } => {
                                 set_disconnect_error(
@@ -472,14 +481,6 @@ impl RpcSyncServer {
                             };
                             let responses =
                                 futures_executor::block_on(endpoint.run_handlers((), requests));
-                            if keepalive_config
-                                .as_ref()
-                                .is_some_and(|c| c.mark_progress_on_handler_completion)
-                                && let Some(probe) =
-                                    keepalive_config.as_ref().and_then(|c| c.progress.clone())
-                            {
-                                probe.mark();
-                            }
                             if !responses.is_empty() {
                                 let mut dispatcher_guard =
                                     futures_executor::block_on(dispatcher.lock());

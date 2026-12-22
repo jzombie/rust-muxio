@@ -12,6 +12,12 @@ use super::Instant;
 /// keepalives, and the peer watchdog declares the connection dead through
 /// the usual disconnect path. With no probe configured, keepalive is purely
 /// runtime-level.
+///
+/// This is for applications with a continuous external loop (UI, game,
+/// event loop) that stamps once per iteration. Transports never stamp
+/// the probe automatically: a handler wedged inside dispatch already
+/// stalls pong generation natively, because pongs are answered from the
+/// reader/dispatch loop itself.
 #[derive(Clone)]
 pub struct ProgressProbe {
     last_marked: Arc<Mutex<Instant>>,

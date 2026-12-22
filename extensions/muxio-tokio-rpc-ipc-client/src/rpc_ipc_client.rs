@@ -95,20 +95,26 @@ impl RpcIpcClient {
 
     #[instrument(skip(self))]
     async fn shutdown_async(&self) {
-        // Terminate the writer task first (idempotent): dropping the
-        // write half delivers EOF to the peer promptly. Without this,
-        // `self.tx` keeps the priority write loop — and the socket —
-        // open for as long as the application retains this client,
-        // e.g. after a framing error or EOF ended the read stream.
-        // The reader task is NOT aborted here: shutdown is often
+        // Flip the flag FIRST: `is_connected()` must never report
+        // connected against an aborted writer. Then terminate the
+        // writer task (idempotent): dropping the write half
+        // delivers EOF to the peer promptly. Without this, `self.tx`
+        // keeps the priority write loop — and the socket — open for
+        // as long as the application retains this client, e.g.
+        // after a framing error or EOF ended the read stream. The
+        // reader task is NOT aborted here: shutdown is often
         // invoked BY the reader task, and aborting it would cancel
         // this very teardown mid-flight.
+        let was_connected = self.is_connected.swap(false, Ordering::SeqCst);
         self.writer_abort.abort();
-        // Always mark disconnected and fail every pending stream, even if a
-        // prior path already flipped the flag — otherwise a late disconnect
-        // silently leaves client channels (and the UI waiting on them) hung.
-        self.is_connected.store(false, Ordering::SeqCst);
-        if let Ok(guard) = self.state_change_handler.lock()
+        // Fire `Disconnected` only for the caller that flipped the
+        // flag: racing shutdowns (watchdog vs reader EOF vs `Drop`)
+        // must notify exactly once. Pending streams are still failed
+        // unconditionally below — a prior path may have flipped the
+        // flag without reaching the dispatcher (e.g. `Drop`'s sync
+        // path when `try_lock` was contended).
+        if was_connected
+            && let Ok(guard) = self.state_change_handler.lock()
             && let Some(handler) = guard.as_ref()
         {
             handler(RpcTransportState::Disconnected);
@@ -304,10 +310,12 @@ impl RpcIpcClient {
                 let weak_for_watchdog = weak_client.clone();
                 let state_for_watchdog = keepalive_state.clone();
                 let watchdog_handle = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(config.tick_duration());
-                    interval.tick().await;
                     loop {
-                        interval.tick().await;
+                        // Sleep until the state machine's exact next
+                        // deadline (ping due / timeout) — a fixed
+                        // period can alias past both for tight
+                        // ping/idle configurations.
+                        tokio::time::sleep(state_for_watchdog.next_deadline(&config)).await;
                         let Some(client) = weak_for_watchdog.upgrade() else {
                             break;
                         };
@@ -407,16 +415,6 @@ impl muxio_rpc_service_endpoint::client_read_channel::ClientReadTarget for RpcIp
     }
     async fn shutdown(&self) {
         self.shutdown_async().await;
-    }
-
-    fn progress_probe(&self) -> Option<ProgressProbe> {
-        self.progress()
-    }
-
-    fn mark_progress_on_handler_completion(&self) -> bool {
-        self.keepalive_config
-            .as_ref()
-            .is_some_and(|config| config.mark_progress_on_handler_completion)
     }
 }
 

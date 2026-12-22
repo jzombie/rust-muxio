@@ -383,13 +383,6 @@ impl RpcServer {
                             }
                         };
                         let responses = endpoint.run_handlers(context.clone(), requests).await;
-                        if context
-                            .keepalive_config
-                            .as_ref()
-                            .is_some_and(|c| c.mark_progress_on_handler_completion)
-                        {
-                            context.mark_progress();
-                        }
                         if !responses.is_empty() {
                             let mut dispatcher = context.dispatcher.lock().await;
                             let _ = endpoint.send_responses(&mut dispatcher, responses, on_emit);
@@ -447,13 +440,14 @@ impl RpcServer {
         let mut sender_done = false;
         let mut reader_done = false;
         let mut close_rx = context.close_tx.subscribe();
-        let mut tick_interval = context
-            .keepalive_config
-            .as_ref()
-            .map(|config| tokio::time::interval(config.tick_duration()));
-        if let Some(interval) = tick_interval.as_mut() {
-            interval.tick().await;
-        }
+        // Deadline-driven watchdog: the sleep is reset to the state
+        // machine's exact next deadline after every tick, so pings
+        // fire on schedule for any ping/idle pairing.
+        let mut tick_sleep = context.keepalive_config.as_ref().map(|config| {
+            Box::pin(tokio::time::sleep(
+                context.keepalive_state.next_deadline(config),
+            ))
+        });
 
         loop {
             tokio::select! {
@@ -492,9 +486,9 @@ impl RpcServer {
                     }
                 }
                 _ = async {
-                    match tick_interval.as_mut() {
-                        Some(interval) => interval.tick().await,
-                        None => std::future::pending::<tokio::time::Instant>().await,
+                    match tick_sleep.as_mut() {
+                        Some(sleep) => sleep.as_mut().await,
+                        None => std::future::pending::<()>().await,
                     }
                 } => {
                     if let Some(config) = &context.keepalive_config {
@@ -512,6 +506,9 @@ impl RpcServer {
                             }
                             KeepaliveTick::Idle => {}
                         }
+                        tick_sleep = Some(Box::pin(tokio::time::sleep(
+                            context.keepalive_state.next_deadline(config),
+                        )));
                     }
                 }
             }

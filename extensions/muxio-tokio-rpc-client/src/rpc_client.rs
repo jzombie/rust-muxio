@@ -94,20 +94,20 @@ impl RpcClient {
 
     #[instrument(skip(self))]
     async fn shutdown_async(&self) {
-        // Terminate the writer task first (idempotent): dropping the
-        // sink delivers EOF/FIN to the peer promptly. Without this,
-        // `self.tx` keeps the priority write loop — and the socket —
-        // open for as long as the application retains this client,
-        // e.g. after a framing error or peer Close ended the read
+        // Flip the flag FIRST: `is_connected()` must never report
+        // connected against an aborted writer. Then terminate the
+        // writer task (idempotent): dropping the sink delivers
+        // EOF/FIN to the peer promptly. Without this, `self.tx`
+        // keeps the priority write loop — and the socket — open for
+        // as long as the application retains this client, e.g.
+        // after a framing error or peer Close ended the read
         // stream. The reader task is NOT aborted here: shutdown is
         // often invoked BY the reader task, and aborting it would
         // cancel this very teardown mid-flight.
+        let was_connected = self.is_connected.swap(false, Ordering::SeqCst);
         self.writer_abort.abort();
-        tracing::debug!(
-            "Entered. Current is_connected: {}",
-            self.is_connected.load(Ordering::Relaxed)
-        );
-        if self.is_connected.swap(false, Ordering::SeqCst) {
+        tracing::debug!("Entered. Current is_connected: {was_connected}");
+        if was_connected {
             tracing::debug!("`is_connected` was true, proceeding with async shutdown.");
             if let Ok(guard) = self.state_change_handler.lock() {
                 if let Some(handler) = guard.as_ref() {
@@ -299,10 +299,12 @@ impl RpcClient {
                 let weak_for_watchdog = weak_client.clone();
                 let state_for_watchdog = keepalive_state.clone();
                 let watchdog_handle = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(config.tick_duration());
-                    interval.tick().await;
                     loop {
-                        interval.tick().await;
+                        // Sleep until the state machine's exact next
+                        // deadline (ping due / timeout) — a fixed
+                        // period can alias past both for tight
+                        // ping/idle configurations.
+                        tokio::time::sleep(state_for_watchdog.next_deadline(&config)).await;
                         let Some(client) = weak_for_watchdog.upgrade() else {
                             break;
                         };
@@ -393,16 +395,6 @@ impl muxio_rpc_service_endpoint::client_read_channel::ClientReadTarget for RpcCl
     }
     async fn shutdown(&self) {
         self.shutdown_async().await;
-    }
-
-    fn progress_probe(&self) -> Option<ProgressProbe> {
-        self.progress()
-    }
-
-    fn mark_progress_on_handler_completion(&self) -> bool {
-        self.keepalive_config
-            .as_ref()
-            .is_some_and(|config| config.mark_progress_on_handler_completion)
     }
 }
 

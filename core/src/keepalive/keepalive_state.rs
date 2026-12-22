@@ -91,10 +91,12 @@ impl KeepaliveInner {
 /// Per-connection keepalive bookkeeping, shared across transports.
 /// Both ends of a connection run this same state machine.
 ///
-/// Transports own the timer that drives [`tick`](Self::tick) (a tokio
-/// interval, a std thread sleep loop, or — for WASM — the host glue
-/// calling a tick method periodically); the state machine itself is
-/// identical everywhere.
+/// Transports own the timer that drives [`tick`](Self::tick): the
+/// in-process runtimes sleep until [`next_deadline`](Self::next_deadline)
+/// (tokio `sleep`, a std monitor blocked in a timed wait), while the
+/// WASM host glue polls at the fixed
+/// [`KeepaliveConfig::tick_duration`] cadence; the state machine itself
+/// is identical everywhere.
 pub struct KeepaliveState {
     inner: Mutex<KeepaliveInner>,
 }
@@ -252,6 +254,71 @@ impl KeepaliveState {
             return Self::send_ping_locked(&mut inner, now);
         }
         KeepaliveTick::Idle
+    }
+
+    /// How long the driver may sleep before the next `tick()` can
+    /// change outcome: the earliest of the idle-silence timeout, the
+    /// outstanding-ping timeout (while a ping is unanswered), and the
+    /// next ping/re-probe emission time. Timeout candidates carry a
+    /// 1ms epsilon because `tick` fires strictly *past* `idle_timeout`.
+    ///
+    /// Driving the watchdog from this deadline (instead of a fixed
+    /// period) is what keeps configurations with
+    /// `ping_interval < idle_timeout < 2 * ping_interval` correct: the
+    /// driver wakes exactly when a ping comes due, never a full
+    /// fixed tick after the last inbound frame. Inbound frames
+    /// (`touch`, `on_pong`) only ever move these deadlines later, so
+    /// they never need to wake a parked driver early — a wake at the
+    /// stale earlier deadline simply ticks `Idle` and recomputes. The
+    /// one mutation that can move a deadline *earlier* is
+    /// `ProgressProbe::mark()` clearing staleness, which no parked
+    /// timer can observe; the stale-probe branch below therefore
+    /// bounds the sleep by `tick_duration()` so recovery is picked up
+    /// within one fixed-poll interval, with RTT headroom to spare.
+    pub fn next_deadline(&self, config: &KeepaliveConfig) -> Duration {
+        const TIMEOUT_EPSILON: Duration = Duration::from_millis(1);
+        let now = Instant::now();
+        let inner = lock(&self.inner);
+        let idle_for = now.saturating_duration_since(inner.last_seen);
+        let since_last_ping = inner
+            .last_ping_sent_at
+            .map(|sent_at| now.saturating_duration_since(sent_at));
+
+        // Silence timeout: fires once `idle_for > idle_timeout`.
+        let mut earliest = config
+            .idle_timeout
+            .saturating_sub(idle_for)
+            .saturating_add(TIMEOUT_EPSILON);
+        // Outstanding-ping timeout, even while data keeps arriving.
+        if inner.outstanding_first_token.is_some()
+            && let Some(since) = inner.outstanding_since
+        {
+            let outstanding_for = now.saturating_duration_since(since);
+            let remaining = config
+                .idle_timeout
+                .saturating_sub(outstanding_for)
+                .saturating_add(TIMEOUT_EPSILON);
+            earliest = earliest.min(remaining);
+        }
+        // Next ping emission: once the peer has been silent for
+        // `ping_interval` AND `ping_interval` has passed since the
+        // last ping. While the progress probe is stale `tick`
+        // suppresses outbound pings, but `probe.mark()` recovery
+        // cannot wake a parked driver — so clamp the wake to at
+        // least `tick_duration()` (never a zero busy-spin) instead
+        // of sleeping straight to the idle timeout past a recovery.
+        let silence_remaining = config.ping_interval.saturating_sub(idle_for);
+        let cadence_remaining = since_last_ping
+            .map(|d| config.ping_interval.saturating_sub(d))
+            .unwrap_or(Duration::ZERO);
+        let ping_remaining = silence_remaining.max(cadence_remaining);
+        let ping_remaining = if config.progress_is_stale() {
+            ping_remaining.max(config.tick_duration())
+        } else {
+            ping_remaining
+        };
+        earliest = earliest.min(ping_remaining);
+        earliest
     }
 }
 
@@ -451,6 +518,70 @@ mod tests {
         // been silent for at least `ping_interval` again.
         probe.mark();
         std::thread::sleep(Duration::from_millis(2));
+        assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
+    }
+
+    #[test]
+    fn next_deadline_on_fresh_state_is_the_ping_time() {
+        // Tight config (`ping < idle < 2 * ping`): a fixed-period
+        // driver at the old `tick_duration` would tick at 7.5s (Idle,
+        // ping not yet due) and 15s (TimedOut) without ever pinging.
+        // The deadline driver wakes at the ping time itself.
+        let config = KeepaliveConfig::new(Duration::from_secs(10), Duration::from_secs(15));
+        let state = KeepaliveState::new();
+        let deadline = state.next_deadline(&config);
+        assert!(
+            deadline <= Duration::from_secs(10) && deadline > Duration::from_secs(9),
+            "fresh-state deadline is ~ping_interval away, got {deadline:?}"
+        );
+    }
+
+    #[test]
+    fn next_deadline_tracks_outstanding_timeout_despite_touch() {
+        let state = KeepaliveState::new();
+        let config = test_config();
+        wait_ping_due();
+        assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
+        // Prompt-deadline is the re-probe cadence, not the timeout.
+        let deadline = state.next_deadline(&config);
+        assert!(
+            deadline <= Duration::from_millis(6),
+            "re-probe deadline after a ping: {deadline:?}"
+        );
+        // Data keeps arriving (touch) but the ping stays unanswered:
+        // past `idle_timeout` since the ping, the outstanding
+        // candidate (with its 1ms epsilon) is the earliest deadline.
+        std::thread::sleep(Duration::from_millis(32));
+        state.touch();
+        let deadline = state.next_deadline(&config);
+        assert!(
+            deadline <= Duration::from_millis(1),
+            "outstanding-timeout deadline must be imminent despite fresh last_seen: {deadline:?}"
+        );
+    }
+
+    #[test]
+    fn stale_probe_deadline_wakes_within_tick_duration_for_recovery() {
+        use super::super::ProgressProbe;
+        let probe = ProgressProbe::new();
+        let config = KeepaliveConfig::new(Duration::from_millis(10), Duration::from_millis(30))
+            .with_progress(probe.clone());
+        // Let the probe go stale before sampling the deadline.
+        std::thread::sleep(Duration::from_millis(35));
+        let state = KeepaliveState::new();
+        assert!(config.progress_is_stale());
+        let deadline = state.next_deadline(&config);
+        assert!(
+            deadline <= config.tick_duration(),
+            "stale-probe deadline must wake within tick_duration for mark() recovery, got {deadline:?} (tick {} / idle {:?})",
+            config.tick_duration().as_millis(),
+            config.idle_timeout
+        );
+        assert!(!deadline.is_zero(), "must not busy-spin on a zero deadline");
+        // Recovery: marking the probe makes the very next due tick
+        // ping again instead of the driver sleeping to the timeout.
+        probe.mark();
+        std::thread::sleep(Duration::from_millis(12));
         assert!(matches!(state.tick(&config), KeepaliveTick::SendPing(_)));
     }
 
