@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/) and this 
 
 - **Transport keepalive (#141):** all transports now detect silent peers and disconnect them.
 - **Server-initiated close:** server handles can now close a single connection.
+- **Protocol fuzzing:** cargo-fuzz targets cover the frame, keepalive, and RPC decoding layers in CI.
 
 ## [0.17.5-alpha] - 2026-11-30
 

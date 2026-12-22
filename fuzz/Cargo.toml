@@ -1,0 +1,50 @@
+[package]
+name = "muxio-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+muxio-core = { path = "../core" }
+
+[[bin]]
+name = "frame_codec"
+path = "fuzz_targets/frame_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_mux_stream_decoder"
+path = "fuzz_targets/frame_mux_stream_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keepalive_frame_filter"
+path = "fuzz_targets/keepalive_frame_filter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protocol_pipeline"
+path = "fuzz_targets/protocol_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc_stream_decoder"
+path = "fuzz_targets/rpc_stream_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
