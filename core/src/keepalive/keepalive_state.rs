@@ -97,6 +97,9 @@ impl KeepaliveInner {
 /// WASM host glue polls at the fixed
 /// [`KeepaliveConfig::tick_duration`] cadence; the state machine itself
 /// is identical everywhere.
+///
+/// Both ends are expected to run the same version of Muxio.
+/// Compatibility between different versions is not guaranteed or tested.
 pub struct KeepaliveState {
     inner: Mutex<KeepaliveInner>,
 }

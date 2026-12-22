@@ -15,6 +15,10 @@ use crate::{
 ///
 /// This is used to package and unpack frames for transmission across a stream, ensuring
 /// that all necessary metadata is included alongside the actual payload.
+///
+/// The header carries no version field. Both ends of a connection are
+/// expected to run the same version of Muxio; compatibility between
+/// different versions is not guaranteed or tested.
 pub struct FrameCodec;
 
 impl FrameCodec {
